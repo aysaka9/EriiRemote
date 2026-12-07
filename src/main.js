@@ -826,6 +826,13 @@ function ensureRdpWddmPolicy() {
   execFile('reg', ['add', key, '/v', 'fEnableWddmDriver', '/t', 'REG_DWORD', '/d', '1', '/f'], { windowsHide: true }, () => {});
 }
 
+// Toggle Microsoft official RDP client UDP transport policy (fClientDisableUDP)
+function applyRdpUdpPolicy(disableUdp) {
+  const key = 'HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows NT\\Terminal Services\\Client';
+  const val = disableUdp ? '1' : '0';
+  execFile('reg', ['add', key, '/v', 'fClientDisableUDP', '/t', 'REG_DWORD', '/d', val, '/f'], { windowsHide: true }, () => {});
+}
+
 function checkExternalEasyTier() {
   return new Promise((resolve) => {
     execFile('tasklist', ['/FI', 'IMAGENAME eq easytier-core.exe', '/NH'], { windowsHide: true }, (err, stdout) => {
@@ -1221,6 +1228,7 @@ app.whenReady().then(async () => {
   startControlServer();
   ensureFirewallRule();
   ensureRdpWddmPolicy();
+  applyRdpUdpPolicy(Boolean(loadAppData().config.rdp_disable_udp));
   ensureRdpSigningCert().catch(() => {});
   ensureMsrdcInstalled().catch(() => {});
   await startEasyTierEngine(false);
@@ -1266,6 +1274,7 @@ ipcMain.handle('save-config', async (_e, newCfg) => {
   const data = loadAppData();
   data.config = { ...data.config, ...newCfg };
   saveAppData(data);
+  applyRdpUdpPolicy(Boolean(data.config.rdp_disable_udp));
   const autoRes = await setWindowsAutoStart(Boolean(data.config.autoStart));
   const res = await startEasyTierEngine(true);
   return { ok: true, engine: res, autoStart: autoRes };

@@ -770,6 +770,13 @@ function renderSettings() {
       </div>
       <div class="form-row switch-row">
         <div>
+          <label style="margin:0;">关闭 RDP UDP 传输（仅走 TCP，缓解抖动与 Win11 卡死）</label>
+          <div class="hint">仅关闭远程桌面内层 UDP，不影响 EasyTier P2P 直连；办公更稳，重新连接 RDP 后生效</div>
+        </div>
+        <input type="checkbox" id="cfgDisableRdpUdp" ${cfg.rdp_disable_udp === true ? 'checked' : ''} style="width:18px;height:18px;cursor:pointer;" />
+      </div>
+      <div class="form-row switch-row">
+        <div>
           <label style="margin:0;">本机共享文件夹（互传文件默认目录）</label>
           <div class="hint"><code>${escapeHtml(appData.shareDir || '文档\\EriiRemote共享')}</code></div>
         </div>
@@ -822,6 +829,7 @@ function renderSettings() {
       nas_https_port: Number(document.getElementById('cfgNasHttps').value) || 5667,
       public_peers: document.getElementById('cfgPeers').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
       allow_remote_power: document.getElementById('cfgAllowPower').checked,
+      rdp_disable_udp: document.getElementById('cfgDisableRdpUdp').checked,
       auto_update: document.getElementById('cfgAutoUpdate').checked,
       autoStart: document.getElementById('cfgAutoStart').checked
     };
