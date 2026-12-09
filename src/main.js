@@ -1465,6 +1465,7 @@ function writeMsrdcRdpFile(target) {
   const content = [
     `full address:s:${target}`,
     'screen mode id:i:1',
+    'keyboardhook:i:1',
     'dynamic resolution:i:1',
     'smart sizing:i:0',
     'desktopwidth:i:1600',
@@ -1498,7 +1499,7 @@ function writeMsrdcRdpFile(target) {
 function ensureRdpDynamicResolution() {
   try {
     const p = path.join(app.getPath('documents'), 'Default.rdp');
-    const wanted = { 'dynamic resolution': 'i:1', 'smart sizing': 'i:1' };
+    const wanted = { 'dynamic resolution': 'i:1', 'smart sizing': 'i:1', 'keyboardhook': 'i:1' };
     let text = '';
     const exists = fs.existsSync(p);
     if (exists) {
