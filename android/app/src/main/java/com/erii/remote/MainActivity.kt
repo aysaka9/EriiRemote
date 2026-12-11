@@ -1,12 +1,16 @@
 package com.erii.remote
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.VpnService
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -20,6 +24,9 @@ import android.webkit.WebViewClient
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.ContextCompat
+import com.easytier.jni.EasyTierJNI
+import org.json.JSONArray
 import org.json.JSONObject
 import java.io.BufferedInputStream
 import java.io.BufferedReader
@@ -39,6 +46,21 @@ class MainActivity : AppCompatActivity() {
 
     private var pendingUploadIp: String = ""
     private var pendingUploadToken: String = ""
+    private var pendingVpnToml: String = ""
+
+    private val vpnPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        if (result.resultCode == Activity.RESULT_OK && pendingVpnToml.isNotBlank()) {
+            launchVpnService(pendingVpnToml)
+        } else {
+            evalJs("window.__onVpnState && window.__onVpnState(${buildVpnStateJson()})")
+        }
+    }
+
+    private val notifPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { /* optional on Android 13+ */ }
 
     private val filePickerLauncher = registerForActivityResult(
         ActivityResultContracts.OpenDocument()
@@ -70,6 +92,16 @@ class MainActivity : AppCompatActivity() {
         setContentView(webView)
         webView.loadUrl("file:///android_asset/www/index.html")
 
+        EriiVpnService.onStateChanged = {
+            evalJs("window.__onVpnState && window.__onVpnState(${buildVpnStateJson()})")
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            if (ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                notifPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+            }
+        }
+
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
                 webView.evaluateJavascript("window.__onBackPress ? window.__onBackPress() : false") { res ->
@@ -85,7 +117,75 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         super.onDestroy()
+        EriiVpnService.onStateChanged = null
         ioExecutor.shutdownNow()
+    }
+
+    private fun buildVpnStateJson(): JSONObject {
+        val peers = try { JSONArray(EriiVpnService.latestPeersJson) } catch (_: Throwable) { JSONArray() }
+        return JSONObject().apply {
+            put("jniLoaded", EasyTierJNI.isLoaded)
+            put("running", EriiVpnService.isRunning)
+            put("localIp", EriiVpnService.localIpv4)
+            put("error", EriiVpnService.lastError)
+            put("peers", peers)
+        }
+    }
+
+    private fun launchVpnService(toml: String) {
+        val intent = Intent(this, EriiVpnService::class.java).apply {
+            action = EriiVpnService.ACTION_START
+            putExtra("toml_config", toml)
+        }
+        ContextCompat.startForegroundService(this, intent)
+    }
+
+    private fun buildTomlFromConfig(cfgJson: String): String {
+        val obj = JSONObject(cfgJson)
+        val netName = obj.optString("network_name", "").trim()
+        val netSecret = obj.optString("network_secret", "").trim()
+        val hostname = obj.optString("hostname", "").trim().ifBlank {
+            ("Android-" + (Build.MODEL ?: "Phone")).replace(Regex("[^a-zA-Z0-9_-]"), "-")
+        }
+        val staticIp = obj.optString("static_ip", "").trim()
+        val peersArr = obj.optJSONArray("public_peers")
+        val peers = mutableListOf<String>()
+        if (peersArr != null) {
+            for (i in 0 until peersArr.length()) {
+                val p = peersArr.optString(i, "").trim()
+                if (p.isNotBlank()) peers.add(p)
+            }
+        }
+        if (peers.isEmpty()) {
+            peers.add("tcp://et.sumnight.top:11010")
+            peers.add("tcp://easytier.weiai.org.cn:11010")
+            peers.add("tcp://225284.xyz:11010")
+        }
+        fun escToml(s: String) = s.replace("\\", "\\\\").replace("\"", "\\\"")
+        val sb = StringBuilder()
+        sb.appendLine("""instance_name = "${EriiVpnService.INSTANCE_NAME}"""")
+        sb.appendLine("""hostname = "${escToml(hostname)}"""")
+        if (staticIp.isNotBlank()) {
+            sb.appendLine("""ipv4 = "${escToml(staticIp)}"""")
+            sb.appendLine("dhcp = false")
+        } else {
+            sb.appendLine("dhcp = true")
+        }
+        sb.appendLine("listeners = []")
+        sb.appendLine()
+        sb.appendLine("[network_identity]")
+        sb.appendLine("""network_name = "${escToml(netName)}"""")
+        sb.appendLine("""network_secret = "${escToml(netSecret)}"""")
+        sb.appendLine()
+        for (p in peers) {
+            sb.appendLine("[[peer]]")
+            sb.appendLine("""uri = "${escToml(p)}"""")
+            sb.appendLine()
+        }
+        sb.appendLine("[flags]")
+        sb.appendLine("enable_kcp_proxy = true")
+        sb.appendLine("no_tun = false")
+        return sb.toString()
     }
 
     private fun evalJs(script: String) {
@@ -157,6 +257,40 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun saveConfig(json: String) {
             prefs.edit().putString("config_json", json).apply()
+        }
+
+        @JavascriptInterface
+        fun getVpnState(): String {
+            return buildVpnStateJson().toString()
+        }
+
+        @JavascriptInterface
+        fun startVpn(cfgJson: String): Boolean {
+            return try {
+                val toml = buildTomlFromConfig(cfgJson)
+                pendingVpnToml = toml
+                runOnUiThread {
+                    val prep = VpnService.prepare(this@MainActivity)
+                    if (prep != null) {
+                        vpnPermissionLauncher.launch(prep)
+                    } else {
+                        launchVpnService(toml)
+                    }
+                }
+                true
+            } catch (_: Throwable) {
+                false
+            }
+        }
+
+        @JavascriptInterface
+        fun stopVpn() {
+            runOnUiThread {
+                val intent = Intent(this@MainActivity, EriiVpnService::class.java).apply {
+                    action = EriiVpnService.ACTION_STOP
+                }
+                startService(intent)
+            }
         }
 
         @JavascriptInterface

@@ -187,12 +187,19 @@
 
 <script>
 const hasNative = typeof window.EriiAndroid !== 'undefined';
-let cfg = { network_name: '', network_secret: '', anchor_ip: '', nas_http_port: 5666, nas_https_port: 5667, knownDevices: {}, aliases: {} };
+let cfg = {
+  network_name: '', network_secret: '', anchor_ip: '',
+  hostname: '', static_ip: '',
+  public_peers: ['tcp://et.sumnight.top:11010', 'tcp://easytier.weiai.org.cn:11010', 'tcp://225284.xyz:11010'],
+  nas_http_port: 5666, nas_https_port: 5667, knownDevices: {}, aliases: {}
+};
+let vpnState = { jniLoaded: false, running: false, localIp: '', error: '', peers: [] };
 let devices = [];
 let activeTab = 'devices';
 let selectedKey = null;
 let reqSeq = 1;
 const pendingReqs = new Map();
+const probedIps = new Set();
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -263,17 +270,140 @@ function setTopStatus(ok, text) {
   document.getElementById('topStatusText').textContent = text;
 }
 
+function syncVpnStateFromNative() {
+  if (!hasNative || !window.EriiAndroid.getVpnState) return;
+  try {
+    vpnState = JSON.parse(window.EriiAndroid.getVpnState());
+  } catch {}
+}
+
+window.__onVpnState = (st) => {
+  vpnState = st || vpnState;
+  mergePeersFromVpn();
+  if (vpnState.running && vpnState.localIp) {
+    setTopStatus(true, `${vpnState.localIp}`);
+  } else if (vpnState.running) {
+    setTopStatus(false, 'VPN 握手中...');
+  } else {
+    setTopStatus(false, 'VPN 未开启');
+  }
+  if (activeTab === 'devices' && !selectedKey) render();
+};
+
+function toggleBuiltInVpn() {
+  if (!hasNative) return;
+  if (vpnState.running) {
+    window.EriiAndroid.stopVpn();
+    toast('正在断开异地局域网 VPN...');
+    return;
+  }
+  if (!cfg.network_name || !cfg.network_secret) {
+    toast('请先在设置页配置或导入局域网密钥');
+    switchTab('settings');
+    return;
+  }
+  const ok = window.EriiAndroid.startVpn(JSON.stringify(cfg));
+  if (ok) toast('正在启动内置 EasyTier VPN...');
+  else toast('启动 VPN 失败');
+}
+
+function mergePeersFromVpn() {
+  const map = new Map();
+  let dirty = false;
+  for (const p of (vpnState.peers || [])) {
+    if (!p || !p.ipv4) continue;
+    const key = p.hostname || p.ipv4;
+    if (!cfg.knownDevices[key] || cfg.knownDevices[key].ipv4 !== p.ipv4) {
+      cfg.knownDevices[key] = { ...(cfg.knownDevices[key] || {}), hostname: p.hostname || key, ipv4: p.ipv4 };
+      dirty = true;
+    }
+    const known = cfg.knownDevices[key] || {};
+    map.set(key, {
+      key,
+      hostname: p.hostname || p.ipv4,
+      displayName: (cfg.aliases && cfg.aliases[key]) || p.hostname || p.ipv4,
+      ipv4: p.ipv4,
+      mac: known.mac || '',
+      appVersion: known.appVersion || '',
+      online: true,
+      cost: p.cost || 'p2p',
+      lat: p.lat_ms && p.lat_ms !== '-' ? `${p.lat_ms}ms` : '',
+      isNas: isNas(p)
+    });
+    if (!probedIps.has(p.ipv4)) {
+      probedIps.add(p.ipv4);
+      apiCall(p.ipv4, 'GET', '/api/info', null, 2500).then(r => {
+        if (r.status === 200 && r.data && r.data.ok) {
+          if (r.data.mac) cfg.knownDevices[key].mac = r.data.mac;
+          if (r.data.appVersion) cfg.knownDevices[key].appVersion = r.data.appVersion;
+          saveCfg();
+          mergePeersFromVpn();
+          if (activeTab === 'devices' && !selectedKey) render();
+        }
+      });
+    }
+  }
+  for (const [key, info] of Object.entries(cfg.knownDevices || {})) {
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        hostname: info.hostname || key,
+        displayName: (cfg.aliases && cfg.aliases[key]) || info.hostname || key,
+        ipv4: info.ipv4 || '',
+        mac: info.mac || '',
+        appVersion: info.appVersion || '',
+        online: false,
+        cost: 'offline',
+        lat: '',
+        isNas: isNas(info)
+      });
+    }
+  }
+  if (dirty) saveCfg();
+  devices = Array.from(map.values()).sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName));
+}
+
 async function refreshDevices(showMsg = false) {
-  if (!cfg.network_name || !cfg.network_secret || !cfg.anchor_ip) {
+  syncVpnStateFromNative();
+  if (vpnState.running) {
+    mergePeersFromVpn();
+    // Optionally sync aliases & offline devices from anchor or any online PC
+    const probeTarget = (cfg.anchor_ip && cfg.anchor_ip.trim()) || ((vpnState.peers || [])[0] && vpnState.peers[0].ipv4) || '';
+    if (probeTarget) {
+      const res = await apiCall(probeTarget, 'GET', '/api/peers', null, 3500);
+      if (res.status === 200 && res.data && res.data.ok) {
+        if (res.data.knownDevices) cfg.knownDevices = { ...cfg.knownDevices, ...res.data.knownDevices };
+        if (res.data.aliases) cfg.aliases = { ...cfg.aliases, ...res.data.aliases };
+        if (res.data.nas_http_port) cfg.nas_http_port = res.data.nas_http_port;
+        if (res.data.nas_https_port) cfg.nas_https_port = res.data.nas_https_port;
+        saveCfg();
+        mergePeersFromVpn();
+      }
+    }
+    const onlineCount = devices.filter(x => x.online).length;
+    setTopStatus(Boolean(vpnState.localIp), vpnState.localIp ? `${vpnState.localIp}` : 'VPN 握手中...');
+    if (showMsg) toast(`内置 VPN 运行中 · 发现 ${onlineCount} 台在线设备`);
+    render();
+    return;
+  }
+
+  if (!cfg.network_name || !cfg.network_secret) {
     setTopStatus(false, '未配对');
     render();
     return;
   }
+  if (!cfg.anchor_ip) {
+    setTopStatus(false, 'VPN 未开启');
+    buildDeviceListFromCache();
+    render();
+    if (showMsg) toast('请点击上方「开启异地局域网 VPN」接入局域网');
+    return;
+  }
   setTopStatus(false, '同步中...');
-  const res = await apiCall(cfg.anchor_ip.trim(), 'GET', '/api/peers', null, 5000);
+  const res = await apiCall(cfg.anchor_ip.trim(), 'GET', '/api/peers', null, 4500);
   if (res.status !== 200 || !res.data || !res.data.ok) {
-    setTopStatus(false, '未连上锚点');
-    if (showMsg) toast(res.error || '无法连接锚点电脑，请先打开 EasyTier VPN');
+    setTopStatus(false, 'VPN 未开启');
+    if (showMsg) toast('请先点击上方按钮开启内置 EasyTier VPN');
     buildDeviceListFromCache();
     render();
     return;
@@ -362,33 +492,45 @@ function render() {
 }
 
 function renderDeviceList(el) {
-  if (!cfg.network_name || !cfg.anchor_ip) {
+  if (!cfg.network_name || !cfg.network_secret) {
     el.innerHTML = `
       <div class="card" style="text-align:center;padding:28px 18px;">
         <div style="font-size:36px;margin-bottom:8px;">📱</div>
-        <div style="font-size:16px;font-weight:800;margin-bottom:6px;">欢迎使用 Erii 远程安卓版</div>
+        <div style="font-size:16px;font-weight:800;margin-bottom:6px;">欢迎使用 Erii 远程安卓一体版</div>
         <div style="font-size:13px;color:var(--sub);line-height:1.6;margin-bottom:16px;">
-          1. 在电脑端 Erii 远程「设置 → 复制安卓配对码」<br/>
-          2. 手机开启 EasyTier VPN 连入同一局域网<br/>
-          3. 在下方设置页一键粘贴配对码即可自动同步全部设备
+          已内置 EasyTier 异地组网 VPN 引擎，无需再装第二个 App！<br/>
+          在电脑端「设置 → 复制安卓配对码」，粘贴到下方即可一键组网并控制所有电脑。
         </div>
         <button class="btn btn-primary" onclick="switchTab('settings')">前往一键配对</button>
       </div>`;
     return;
   }
-  if (!devices.length) {
-    el.innerHTML = `
-      <div class="card" style="text-align:center;padding:28px 18px;">
-        <div style="font-size:15px;font-weight:700;margin-bottom:6px;">暂未获取到设备列表</div>
-        <div style="font-size:12px;color:var(--sub);margin-bottom:14px;">请确认手机已打开 EasyTier VPN，且锚点电脑 ${esc(cfg.anchor_ip)} 在线。</div>
-        <div style="display:flex;gap:8px;">
-          <button class="btn btn-sec" onclick="openEasyTierApp()">打开 EasyTier</button>
-          <button class="btn btn-primary" onclick="refreshDevices(true)">重新刷新</button>
+
+  const vpnCard = `
+    <div class="card" style="display:flex;align-items:center;justify-content:space-between;gap:12px;background:${vpnState.running ? 'linear-gradient(135deg,#eff6ff,#eef2ff)' : '#fff'};border-color:${vpnState.running ? '#bfdbfe' : 'var(--border)'};">
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:14px;font-weight:800;color:var(--text);">
+          ${vpnState.running ? (vpnState.localIp ? `🟢 已接入局域网 (${esc(vpnState.localIp)})` : '🟡 正在握手分配虚拟 IP...') : '⚪ 内置 EasyTier VPN 未开启'}
         </div>
+        <div style="font-size:11px;color:${vpnState.error ? 'var(--danger)' : 'var(--sub)'};margin-top:3px;">
+          ${vpnState.error ? esc(vpnState.error) : `网络：${esc(cfg.network_name)} · ${(cfg.public_peers || []).length} 个握手节点`}
+        </div>
+      </div>
+      <button class="btn ${vpnState.running ? 'btn-danger' : 'btn-primary'} btn-sm" onclick="toggleBuiltInVpn()">
+        ${vpnState.running ? '断开 VPN' : '一键开启'}
+      </button>
+    </div>`;
+
+  if (!devices.length) {
+    el.innerHTML = vpnCard + `
+      <div class="card" style="text-align:center;padding:24px 18px;">
+        <div style="font-size:14px;font-weight:700;margin-bottom:6px;">${vpnState.running ? '正在发现同局域网设备...' : '开启上方 VPN 后自动发现全网设备'}</div>
+        <div style="font-size:12px;color:var(--sub);margin-bottom:14px;">组网成功后所有电脑与 NAS 将自动出现在此列表。</div>
+        <button class="btn btn-sec" onclick="refreshDevices(true)">立即刷新列表</button>
       </div>`;
     return;
   }
-  el.innerHTML = devices.map(d => `
+  el.innerHTML = vpnCard + devices.map(d => `
     <div class="card dev-card" onclick="openDevice('${esc(d.key)}')">
       <div class="dev-ico ${d.online ? (d.isNas ? 'nas' : '') : 'off'}">${d.isNas ? 'NAS' : 'PC'}</div>
       <div class="dev-info">
@@ -751,35 +893,34 @@ function dirAction(type) {
 }
 
 function renderSettings(el) {
+  const peersText = (cfg.public_peers || []).join('\n');
   el.innerHTML = `
     <div class="card">
       <div style="font-size:15px;font-weight:800;margin-bottom:8px;">📱 一键导入电脑端配对码</div>
       <div class="field">
         <input class="input" id="pairCodeIn" placeholder="粘贴电脑端复制的 erii://pair/... 配对码" />
-        <div class="hint">在电脑端「设置 → 复制安卓配对码」后粘贴到此处，自动填入全部参数。</div>
+        <div class="hint">在电脑端「设置 → 复制安卓配对码」后粘贴到此处，自动导入密钥与握手节点并启动内置 VPN。</div>
       </div>
-      <button class="btn btn-primary" onclick="importPairCode()">一键导入并连接</button>
+      <button class="btn btn-primary" onclick="importPairCode()">一键导入并启动 VPN</button>
     </div>
 
     <div class="card">
-      <div style="font-size:15px;font-weight:800;margin-bottom:10px;">局域网与锚点配置</div>
+      <div style="font-size:15px;font-weight:800;margin-bottom:10px;">内置 EasyTier VPN 与局域网配置</div>
       <div class="field"><label>局域网名称 (Network Name)</label><input class="input" id="sNet" value="${esc(cfg.network_name)}" /></div>
       <div class="field"><label>局域网密钥 (Network Secret)</label><input class="input" id="sSec" value="${esc(cfg.network_secret)}" /></div>
-      <div class="field"><label>锚点电脑虚拟 IP（任意一台在线电脑，用于拉取全网设备）</label><input class="input" id="sAnchor" value="${esc(cfg.anchor_ip)}" placeholder="例如 10.126.126.1" /></div>
+      <div class="field"><label>握手节点列表（每行一个）</label><textarea class="textarea" id="sPeers">${esc(peersText)}</textarea></div>
+      <div class="field"><label>手机静态虚拟 IP（留空则自动 DHCP，推荐留空）</label><input class="input" id="sStatic" value="${esc(cfg.static_ip || '')}" placeholder="留空表示自动 DHCP" /></div>
+      <div class="field"><label>锚点电脑 IP（可选，用于同步备注名与历史离线设备）</label><input class="input" id="sAnchor" value="${esc(cfg.anchor_ip)}" placeholder="可留空，内置 VPN 自动发现全网设备" /></div>
       <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
         <div class="field"><label>NAS HTTP 端口</label><input class="input" type="number" id="sNasHttp" value="${cfg.nas_http_port || 5666}" /></div>
         <div class="field"><label>NAS HTTPS 端口</label><input class="input" type="number" id="sNasHttps" value="${cfg.nas_https_port || 5667}" /></div>
       </div>
-      <button class="btn btn-primary" onclick="saveSettingsForm()">保存并刷新设备</button>
+      <button class="btn btn-primary" onclick="saveSettingsForm()">保存并重启内置 VPN</button>
     </div>
 
     <div class="card">
-      <div style="font-size:14px;font-weight:700;margin-bottom:8px;">配套客户端快捷入口</div>
-      <div style="display:flex;gap:8px;">
-        <button class="btn btn-sec" onclick="openEasyTierApp()">启动 EasyTier VPN</button>
-        <button class="btn btn-sec" onclick="hasNative&&window.EriiAndroid.openUrl('https://github.com/EasyTier/EasyTier/releases/latest')">下载 EasyTier</button>
-      </div>
-      <div class="hint" style="margin-top:8px;">Erii 远程安卓版 v2.1.0 · 后台零常驻服务、零额外耗电。</div>
+      <div style="font-size:14px;font-weight:700;margin-bottom:6px;">内核状态</div>
+      <div class="hint">Erii 远程安卓一体版 v2.2.0 · 内置 EasyTier JNI 引擎：<b>${vpnState.jniLoaded ? '✅ 已加载' : '⚠️ 未加载'}</b><br/>断开 VPN 后零后台驻留、零额外耗电。</div>
     </div>
   `;
 }
@@ -795,12 +936,13 @@ function importPairCode() {
     cfg.network_name = json.n || '';
     cfg.network_secret = json.s || '';
     if (json.a) cfg.anchor_ip = json.a;
+    if (Array.isArray(json.p) && json.p.length) cfg.public_peers = json.p;
     if (json.nh) cfg.nas_http_port = json.nh;
     if (json.ns) cfg.nas_https_port = json.ns;
     saveCfg();
-    toast('配对码导入成功，正在同步设备...');
+    toast('配对码导入成功，正在启动内置 VPN...');
     switchTab('devices');
-    refreshDevices(true);
+    if (hasNative) window.EriiAndroid.startVpn(JSON.stringify(cfg));
   } catch {
     toast('配对码解析失败，请重新从电脑端复制');
   }
@@ -809,13 +951,17 @@ function importPairCode() {
 function saveSettingsForm() {
   cfg.network_name = document.getElementById('sNet').value.trim();
   cfg.network_secret = document.getElementById('sSec').value.trim();
+  cfg.public_peers = document.getElementById('sPeers').value.split(/\r?\n/).map(x => x.trim()).filter(Boolean);
+  cfg.static_ip = document.getElementById('sStatic').value.trim();
   cfg.anchor_ip = document.getElementById('sAnchor').value.trim();
   cfg.nas_http_port = Number(document.getElementById('sNasHttp').value) || 5666;
   cfg.nas_https_port = Number(document.getElementById('sNasHttps').value) || 5667;
   saveCfg();
-  toast('配置已保存');
+  toast('配置已保存，正在连接内置 VPN...');
   switchTab('devices');
-  refreshDevices(true);
+  if (hasNative && cfg.network_name && cfg.network_secret) {
+    window.EriiAndroid.startVpn(JSON.stringify(cfg));
+  }
 }
 
 window.__onBackPress = () => {
@@ -826,9 +972,11 @@ window.__onBackPress = () => {
 };
 
 loadCfg();
+syncVpnStateFromNative();
 buildDeviceListFromCache();
+if (vpnState.running) mergePeersFromVpn();
 render();
-if (cfg.network_name && cfg.anchor_ip) refreshDevices(false);
+refreshDevices(false);
 </script>
 </body>
 </html>

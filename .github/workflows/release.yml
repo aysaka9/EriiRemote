@@ -59,17 +59,53 @@ jobs:
           distribution: temurin
           java-version: 17
 
+      - name: Cache EasyTier Android JNI (.so)
+        id: cache-jni
+        uses: actions/cache@v4
+        with:
+          path: android/app/src/main/jniLibs/arm64-v8a
+          key: easytier-jni-v2.6.4-arm64-v1
+
+      - name: Build EasyTier Android JNI (arm64-v8a)
+        if: steps.cache-jni.outputs.cache-hit != 'true'
+        run: |
+          set -e
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+          rustup target add aarch64-linux-android
+          cargo install cargo-ndk --locked
+
+          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [ -z "$NDK_PATH" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
+            NDK_PATH="$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)"
+          fi
+          echo "Using NDK: $NDK_PATH"
+          export ANDROID_NDK_HOME="$NDK_PATH"
+          export ANDROID_NDK_ROOT="$NDK_PATH"
+
+          git clone --depth 1 --branch v2.6.4 https://github.com/EasyTier/EasyTier.git /tmp/EasyTier
+          cd /tmp/EasyTier/easytier-contrib/easytier-ffi
+          cargo ndk -t arm64-v8a build --release
+          cd /tmp/EasyTier/easytier-contrib/easytier-android-jni
+          cargo ndk -t arm64-v8a build --release
+
+          mkdir -p "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a"
+          cp /tmp/EasyTier/target/aarch64-linux-android/release/libeasytier_android_jni.so "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/"
+          cp /tmp/EasyTier/target/aarch64-linux-android/release/libeasytier_ffi.so "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/"
+          ls -lh "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/"
+
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '8.5'
 
-      - name: Build Android APK
+      - name: Build Android All-in-One APK
         working-directory: android
         run: |
           gradle assembleRelease --no-daemon
-          TAG_VER="${GITHUB_REF_NAME:-v2.1.0}"
+          TAG_VER="${GITHUB_REF_NAME:-v2.2.0}"
           cp app/build/outputs/apk/release/app-release.apk "EriiRemote-Android-${TAG_VER}.apk"
+          ls -lh "EriiRemote-Android-${TAG_VER}.apk"
 
       - name: Upload Android APK artifact
         uses: actions/upload-artifact@v4
