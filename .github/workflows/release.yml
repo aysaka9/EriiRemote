@@ -88,18 +88,23 @@ jobs:
           sudo apt-get install -y -qq build-essential
           cargo install cargo-ndk --locked
 
-          NDK_PATH="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
-          if [ -z "$NDK_PATH" ] && [ -d "${ANDROID_HOME}/ndk" ]; then
-            NDK_PATH="$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)"
+          NDK_PATH=""
+          if [ -d "${ANDROID_HOME}/ndk" ]; then
+            NDK_PATH="$(ls -d "${ANDROID_HOME}"/ndk/27.* "${ANDROID_HOME}"/ndk/26.* 2>/dev/null | sort -V | tail -n 1 || true)"
+            if [ -z "$NDK_PATH" ]; then
+              NDK_PATH="$(ls -d "${ANDROID_HOME}"/ndk/* | sort -V | tail -n 1)"
+            fi
           fi
+          NDK_PATH="${NDK_PATH:-${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}}"
           echo "Using NDK: $NDK_PATH"
           export ANDROID_NDK_HOME="$NDK_PATH"
           export ANDROID_NDK_ROOT="$NDK_PATH"
+          export BINDGEN_EXTRA_CLANG_ARGS_aarch64_linux_android="--target=aarch64-linux-android24 --sysroot=${NDK_PATH}/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
 
           git clone --depth 1 https://github.com/EasyTier/EasyTier.git /tmp/EasyTier
           cd /tmp/EasyTier/easytier-contrib/easytier-android-jni
           rustup target add aarch64-linux-android
-          cargo ndk -t arm64-v8a build --release
+          cargo ndk -t arm64-v8a -p 24 build --release
 
           mkdir -p "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a"
           cp /tmp/EasyTier/target/aarch64-linux-android/release/libeasytier_android_jni.so "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/"
