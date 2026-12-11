@@ -11,8 +11,8 @@ android {
         applicationId = "com.erii.remote"
         minSdk = 24
         targetSdk = 34
-        versionCode = 220
-        versionName = "2.2.0"
+        versionCode = 300
+        versionName = "3.0.0"
     }
 
     buildTypes {

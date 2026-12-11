@@ -183,13 +183,35 @@
 <div class="modal-mask" id="modalMask" onclick="if(event.target.id==='modalMask')closeModal()">
   <div class="modal-sheet" id="modalSheet"></div>
 </div>
+<div id="rtcOverlay" style="position:fixed;inset:0;background:#0b0f19;z-index:80;display:none;flex-direction:column;">
+  <div style="display:flex;align-items:center;justify-content:space-between;padding:8px 12px;background:rgba(15,23,42,0.92);color:#fff;font-size:12px;gap:6px;">
+    <span id="rtcTitle" style="font-weight:700;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">WebRTC 控屏</span>
+    <div style="display:flex;gap:5px;flex-shrink:0;">
+      <button class="btn btn-sec btn-sm" style="padding:4px 7px;" id="mAudioBtn" onclick="toggleMobileAudio()">🔊</button>
+      <button class="btn btn-sec btn-sm" style="padding:4px 7px;" onclick="toggleMobileKb()">⌨️</button>
+      <button class="btn btn-sec btn-sm" style="padding:4px 7px;" onclick="rtcRightClick()">右键</button>
+      <button class="btn btn-sec btn-sm" style="padding:4px 7px;" onclick="rtcScroll(-120)">下滚</button>
+      <button class="btn btn-danger btn-sm" style="padding:4px 7px;" onclick="closeRtcOverlay()">断开</button>
+    </div>
+  </div>
+  <div id="mKbBar" style="display:none;padding:6px 10px;background:#1e293b;gap:6px;align-items:center;">
+    <input class="input" id="mKbInput" placeholder="输入中文或英文发送给电脑..." style="padding:7px 10px;font-size:13px;" onkeydown="if(event.key==='Enter')sendMobileKbText()" />
+    <button class="btn btn-primary btn-sm" onclick="sendMobileKbText()">发送</button>
+    <button class="btn btn-sec btn-sm" onclick="sendMobileVk(13)">回车</button>
+    <button class="btn btn-sec btn-sm" onclick="sendMobileVk(8)">退格</button>
+  </div>
+  <div style="flex:1;position:relative;display:flex;align-items:center;justify-content:center;overflow:hidden;">
+    <video id="rtcMobileVideo" autoplay playsinline style="width:100%;height:100%;object-fit:contain;touch-action:none;"></video>
+    <div id="rtcMobileMsg" style="position:absolute;color:#cbd5e1;font-size:13px;pointer-events:none;">正在建立 WebRTC 视频流...</div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 
 <script>
 const hasNative = typeof window.EriiAndroid !== 'undefined';
 let cfg = {
   network_name: '', network_secret: '', anchor_ip: '',
-  hostname: '', static_ip: '',
+  hostname: '', static_ip: '', connect_mode: 'webrtc',
   public_peers: ['tcp://et.sumnight.top:11010', 'tcp://easytier.weiai.org.cn:11010', 'tcp://225284.xyz:11010'],
   nas_http_port: 5666, nas_https_port: 5667, knownDevices: {}, aliases: {}
 };
@@ -558,12 +580,24 @@ function formatUptime(sec) {
   return `${m}分钟`;
 }
 
+function setMobileMode(m) {
+  cfg.connect_mode = m;
+  saveCfg();
+  render();
+}
+
 function renderDeviceDetail(el) {
   const dev = devices.find(d => d.key === selectedKey);
   if (!dev) { selectedKey = null; return render(); }
-  const cta = dev.online ? (dev.isNas ? '打开 NAS 管理后台 →' : '进入远程桌面 (RDP) →') : '⚡ 远程开机 (WOL)';
+  const mode = cfg.connect_mode || 'webrtc';
+  const modeInfo = {
+    webrtc: { cta: '进入桌面 (内置 WebRTC) →', sub: `App 内直连控屏 · 含声音/中文键盘 · ${dev.ipv4}` },
+    apollo: { cta: '进入桌面 (Apollo 4K 高刷) →', sub: `Artemis / Moonlight 120Hz 虚拟屏串流 · ${dev.ipv4}` },
+    rdp: { cta: '进入桌面 (微软 RDP) →', sub: `微软官方远程桌面直连 · ${dev.ipv4}` }
+  }[mode] || { cta: '进入桌面 →', sub: dev.ipv4 };
+  const cta = dev.online ? (dev.isNas ? '打开 NAS 管理后台 →' : modeInfo.cta) : '⚡ 远程开机 (WOL)';
   const sub = dev.online
-    ? (dev.isNas ? `http://${dev.ipv4}:${cfg.nas_http_port || 5666}` : `微软远程桌面直连 · ${dev.ipv4}`)
+    ? (dev.isNas ? `http://${dev.ipv4}:${cfg.nas_http_port || 5666}` : modeInfo.sub)
     : (dev.mac ? `MAC: ${dev.mac} · 经在线节点协同唤醒` : '未记录 MAC 地址，可点电源管理手动绑定');
 
   el.innerHTML = `
@@ -572,6 +606,13 @@ function renderDeviceDetail(el) {
       <div style="font-size:16px;font-weight:800;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(dev.displayName)}</div>
       <span class="tag ${dev.online ? '' : 'off'}">${dev.online ? '在线' : '离线'}</span>
     </div>
+
+    ${dev.online && !dev.isNas ? `
+    <div style="display:grid;grid-template-columns:repeat(3,1fr);gap:6px;margin-bottom:10px;background:#e9eef6;padding:4px;border-radius:12px;">
+      <button class="btn btn-sm" style="padding:7px 4px;background:${mode==='webrtc'?'#fff':'transparent'};color:${mode==='webrtc'?'var(--blue)':'var(--sub)'};" onclick="setMobileMode('webrtc')">⚡ WebRTC</button>
+      <button class="btn btn-sm" style="padding:7px 4px;background:${mode==='apollo'?'#fff':'transparent'};color:${mode==='apollo'?'var(--blue)':'var(--sub)'};" onclick="setMobileMode('apollo')">🎮 Apollo</button>
+      <button class="btn btn-sm" style="padding:7px 4px;background:${mode==='rdp'?'#fff':'transparent'};color:${mode==='rdp'?'var(--blue)':'var(--sub)'};" onclick="setMobileMode('rdp')">🪟 RDP</button>
+    </div>` : ''}
 
     <div class="hero ${dev.online ? (dev.isNas ? 'nas' : '') : 'off'}" onclick="onHeroClick()">
       <div class="hero-cta">${cta}</div>
@@ -591,8 +632,8 @@ function renderDeviceDetail(el) {
       <button class="tool-card" onclick="openTermSheet()"><span class="tool-t">⌨️ 远程终端</span><span class="tool-d">免 SSH 执行 PowerShell</span></button>
       <button class="tool-card" onclick="openClipSheet()"><span class="tool-t">📋 剪贴板互传</span><span class="tool-d">手机与电脑秒传文字</span></button>
       <button class="tool-card" onclick="openPowerSheet()"><span class="tool-t">⏻ 电源与隐私</span><span class="tool-d">息屏/静音/锁屏/开关机</span></button>
-      <button class="tool-card" onclick="openMoonlight()"><span class="tool-t">🎮 游戏串流</span><span class="tool-d">唤起 Moonlight / Artemis</span></button>
-      <button class="tool-card" onclick="copyIp('${esc(dev.ipv4)}')"><span class="tool-t">🔗 复制虚拟 IP</span><span class="tool-d">${esc(dev.ipv4 || '无')}</span></button>
+      <button class="tool-card" onclick="openApolloPinSheet()"><span class="tool-t">🔗 Apollo 配对</span><span class="tool-d">免网页提交 4 位 PIN 码</span></button>
+      <button class="tool-card" onclick="copyIp('${esc(dev.ipv4)}')"><span class="tool-t">📋 复制虚拟 IP</span><span class="tool-d">${esc(dev.ipv4 || '无')}</span></button>
     </div>
   `;
 
@@ -614,6 +655,138 @@ function renderDeviceDetail(el) {
 
 function getCurDev() { return devices.find(d => d.key === selectedKey); }
 
+let mPc = null, mDc = null, mTargetIp = '', mLastNorm = [0.5, 0.5];
+function sendMobileInput(cmd) {
+  if (mDc && mDc.readyState === 'open') { try { mDc.send(cmd); } catch {} }
+}
+function getTouchNorm(touch) {
+  const v = document.getElementById('rtcMobileVideo');
+  const rect = v.getBoundingClientRect();
+  const vw = v.videoWidth || rect.width, vh = v.videoHeight || rect.height;
+  const scale = Math.min(rect.width / vw, rect.height / vh);
+  const drawW = vw * scale, drawH = vh * scale;
+  const offX = rect.left + (rect.width - drawW) / 2;
+  const offY = rect.top + (rect.height - drawH) / 2;
+  const nx = Math.max(0, Math.min(1, (touch.clientX - offX) / drawW));
+  const ny = Math.max(0, Math.min(1, (touch.clientY - offY) / drawH));
+  mLastNorm = [nx.toFixed(4), ny.toFixed(4)];
+  return mLastNorm;
+}
+function rtcRightClick() {
+  sendMobileInput(`md|${mLastNorm[0]}|${mLastNorm[1]}|2`);
+  setTimeout(() => sendMobileInput(`mu|${mLastNorm[0]}|${mLastNorm[1]}|2`), 40);
+}
+function rtcScroll(delta) { sendMobileInput(`w|${delta}`); }
+function toggleMobileAudio() {
+  const v = document.getElementById('rtcMobileVideo');
+  v.muted = !v.muted;
+  document.getElementById('mAudioBtn').textContent = v.muted ? '🔇' : '🔊';
+}
+function toggleMobileKb() {
+  const bar = document.getElementById('mKbBar');
+  const show = bar.style.display === 'none';
+  bar.style.display = show ? 'flex' : 'none';
+  if (show) document.getElementById('mKbInput').focus();
+}
+function sendMobileVk(vk) {
+  sendMobileInput(`kd|${vk}`);
+  setTimeout(() => sendMobileInput(`ku|${vk}`), 30);
+}
+function sendMobileKbText() {
+  const inp = document.getElementById('mKbInput');
+  const txt = inp.value;
+  if (!txt) return;
+  const bytes = new TextEncoder().encode(txt);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  sendMobileInput('txt|' + btoa(bin));
+  inp.value = '';
+}
+function closeRtcOverlay() {
+  document.getElementById('rtcOverlay').style.display = 'none';
+  if (mPc) { try { mPc.close(); } catch {} mPc = null; mDc = null; }
+  if (mTargetIp) { apiCall(mTargetIp, 'POST', '/api/rtc/stop', {}, 2500); mTargetIp = ''; }
+}
+async function openMobileWebRtc(dev) {
+  mTargetIp = dev.ipv4;
+  document.getElementById('rtcTitle').textContent = `${dev.displayName} (${dev.ipv4})`;
+  document.getElementById('rtcMobileMsg').style.display = 'block';
+  document.getElementById('rtcMobileMsg').textContent = '正在建立 WebRTC 加密直连...';
+  document.getElementById('rtcOverlay').style.display = 'flex';
+  if (mPc) { try { mPc.close(); } catch {} }
+  mPc = new RTCPeerConnection({ iceServers: [] });
+  mDc = mPc.createDataChannel('input', { ordered: true });
+  mPc.addTransceiver('video', { direction: 'recvonly' });
+  mPc.addTransceiver('audio', { direction: 'recvonly' });
+  mPc.ontrack = (ev) => {
+    document.getElementById('rtcMobileVideo').srcObject = ev.streams[0];
+    document.getElementById('rtcMobileMsg').style.display = 'none';
+  };
+  const offer = await mPc.createOffer();
+  await mPc.setLocalDescription(offer);
+  await new Promise((resolve) => {
+    if (mPc.iceGatheringState === 'complete') return resolve();
+    const t = setTimeout(resolve, 1000);
+    mPc.onicegatheringstatechange = () => { if (mPc && mPc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); } };
+  });
+  const res = await apiCall(dev.ipv4, 'POST', '/api/rtc/offer', {
+    type: mPc.localDescription.type, sdp: mPc.localDescription.sdp, maxWidth: 1280, maxFps: 30
+  }, 15000);
+  if (res.status !== 200 || !res.data || !res.data.ok) {
+    document.getElementById('rtcMobileMsg').textContent = (res.data && res.data.error) || '连接失败（需电脑端运行 Erii远程-WebRTC）';
+    return;
+  }
+  await mPc.setRemoteDescription({ type: res.data.type || 'answer', sdp: res.data.sdp });
+}
+(function bindMobileVideoTouch() {
+  const v = document.getElementById('rtcMobileVideo');
+  let moved = false, startTs = 0;
+  v.addEventListener('touchstart', (e) => {
+    if (!e.touches.length) return;
+    e.preventDefault();
+    moved = false; startTs = Date.now();
+    const [nx, ny] = getTouchNorm(e.touches[0]);
+    sendMobileInput(`m|${nx}|${ny}`);
+  }, { passive: false });
+  v.addEventListener('touchmove', (e) => {
+    if (!e.touches.length) return;
+    e.preventDefault();
+    moved = true;
+    const [nx, ny] = getTouchNorm(e.touches[0]);
+    sendMobileInput(`m|${nx}|${ny}`);
+  }, { passive: false });
+  v.addEventListener('touchend', (e) => {
+    e.preventDefault();
+    if (!moved && Date.now() - startTs < 400) {
+      sendMobileInput(`md|${mLastNorm[0]}|${mLastNorm[1]}|0`);
+      setTimeout(() => sendMobileInput(`mu|${mLastNorm[0]}|${mLastNorm[1]}|0`), 40);
+    }
+  }, { passive: false });
+})();
+
+function openApolloPinSheet() {
+  const dev = getCurDev();
+  if (!dev || !dev.online) return toast('设备离线');
+  showSheet(`
+    <div class="modal-head"><h3 class="modal-title">提交 Apollo 配对 PIN</h3><button class="btn btn-sec btn-sm" onclick="closeModal()">关闭</button></div>
+    <div class="field">
+      <label>输入 Artemis / Moonlight 显示的 4 位 PIN 码</label>
+      <input class="input" id="mPinIn" type="number" placeholder="例如 1234" />
+      <div class="hint">自动走 17988 加密通道完成配对，无需进 47990 网页或输密码。</div>
+    </div>
+    <button class="btn btn-primary" onclick="submitMobileApolloPin()">一键完成配对</button>
+  `);
+}
+
+async function submitMobileApolloPin() {
+  const dev = getCurDev();
+  const pin = (document.getElementById('mPinIn').value || '').trim();
+  if (!/^\d{4}$/.test(pin)) return toast('请输入 4 位数字 PIN 码');
+  const r = await apiCall(dev.ipv4, 'POST', '/api/apollo/pair', { pin }, 6000);
+  if (r.status === 200 && r.data && r.data.ok) { toast('✅ 配对成功！切换到 Apollo 模式即可 4K 串流'); closeModal(); }
+  else toast((r.data && r.data.error) || r.error || '配对失败');
+}
+
 function onHeroClick() {
   const dev = getCurDev();
   if (!dev) return;
@@ -625,11 +798,24 @@ function onHeroClick() {
     hasNative && window.EriiAndroid.openUrl(`http://${dev.ipv4}:${cfg.nas_http_port || 5666}`);
     return;
   }
-  if (hasNative) {
+  const mode = cfg.connect_mode || 'webrtc';
+  if (mode === 'webrtc') {
+    openMobileWebRtc(dev);
+  } else if (mode === 'apollo') {
+    if (hasNative) {
+      window.EriiAndroid.setClipboard(dev.ipv4);
+      const ok = window.EriiAndroid.launchPackage('com.limelight.noir') || window.EriiAndroid.launchPackage('com.limelight');
+      if (ok) toast(`已启动 Artemis/Moonlight（IP ${dev.ipv4} 已复制）`);
+      else {
+        toast('未检测到 Artemis/Moonlight，正在前往 Artemis 下载页...');
+        window.EriiAndroid.openUrl('https://github.com/ClassicOldSong/moonlight-android/releases/latest');
+      }
+    }
+  } else if (hasNative) {
     const ok = window.EriiAndroid.openRdp(dev.ipv4);
     if (!ok) {
       window.EriiAndroid.setClipboard(dev.ipv4);
-      toast('未检测到微软远程桌面 App，已复制 IP（请安装 Windows App / RD Client）');
+      toast('未检测到微软远程桌面 App，已复制 IP（也可切到上方 WebRTC 模式免装外部 App 直连）');
     }
   }
 }
@@ -920,7 +1106,7 @@ function renderSettings(el) {
 
     <div class="card">
       <div style="font-size:14px;font-weight:700;margin-bottom:6px;">内核状态</div>
-      <div class="hint">Erii 远程安卓一体版 v2.2.0 · 内置 EasyTier JNI 引擎：<b>${vpnState.jniLoaded ? '✅ 已加载' : '⚠️ 未加载'}</b><br/>断开 VPN 后零后台驻留、零额外耗电。</div>
+      <div class="hint">Erii 远程安卓一体版 v3.0.0（WebRTC / Apollo / RDP 三引擎）· 内置 EasyTier JNI：<b>${vpnState.jniLoaded ? '✅ 已加载' : '⚠️ 未加载'}</b><br/>断开 VPN 后零后台驻留、零额外耗电。</div>
     </div>
   `;
 }
@@ -965,6 +1151,7 @@ function saveSettingsForm() {
 }
 
 window.__onBackPress = () => {
+  if (document.getElementById('rtcOverlay').style.display === 'flex') { closeRtcOverlay(); return true; }
   if (document.getElementById('modalMask').classList.contains('show')) { closeModal(); return true; }
   if (selectedKey) { selectedKey = null; render(); return true; }
   if (activeTab !== 'devices') { switchTab('devices'); return true; }

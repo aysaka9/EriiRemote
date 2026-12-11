@@ -188,11 +188,18 @@ function renderDeviceDetail() {
   const isP2p = dev.cost === 'p2p';
   const quickItems = (appData.quickLaunches && appData.quickLaunches[dev.key]) || [];
 
+  const connectMode = (appData.config && appData.config.default_connect_mode) || 'webrtc';
+  const modeMeta = {
+    webrtc: { cta: '进入桌面 (WebRTC 极速控屏) →', sub: `零微软 RDP · 免密码 · 含声音与中文输入 · ${dev.ipv4}` },
+    apollo: { cta: '进入桌面 (Apollo 4K 高刷) →', sub: `Apollo 虚拟屏 + Moonlight 120Hz 串流 · ${dev.ipv4}` },
+    rdp: { cta: '进入桌面 (微软 RDP) →', sub: `Windows 原生远程桌面 (动态分辨率) · ${dev.ipv4}` }
+  }[connectMode] || { cta: '进入桌面 →', sub: dev.ipv4 };
+
   const ctaText = dev.online
-    ? (dev.isNas ? '打开 NAS 管理后台 →' : '进入桌面 →')
+    ? (dev.isNas ? '打开 NAS 管理后台 →' : modeMeta.cta)
     : (dev.mac ? '⚡ 远程开机 (WOL)' : '⚡ 绑定 MAC 并远程开机');
   const subText = dev.online
-    ? (dev.isNas ? `高速直连 · http://${dev.ipv4}:${nasPorts.http}` : `Windows RDP 极清远程桌面 · ${dev.ipv4}`)
+    ? (dev.isNas ? `高速直连 · http://${dev.ipv4}:${nasPorts.http}` : modeMeta.sub)
     : (dev.mac ? `已记录 MAC：${dev.mac} · 支持局域网及跨网协同唤醒` : `上次记录 IP：${dev.ipv4 || '未知'} · 点击设置 MAC 地址以启用远程开机`);
 
   panel.innerHTML = `
@@ -214,6 +221,15 @@ function renderDeviceDetail() {
     </div>
 
     <div class="hero-wrapper">
+      ${dev.online && !dev.isNas ? `
+      <div class="mode-switch-bar">
+        <span style="font-size:12px;font-weight:600;color:var(--text-sub);">连接引擎</span>
+        <div class="mode-pills">
+          <button class="mode-pill ${connectMode === 'webrtc' ? 'active' : ''}" data-cmode="webrtc">⚡ WebRTC 直连</button>
+          <button class="mode-pill ${connectMode === 'apollo' ? 'active' : ''}" data-cmode="apollo">🎮 Apollo 4K高刷</button>
+          <button class="mode-pill ${connectMode === 'rdp' ? 'active' : ''}" data-cmode="rdp">🪟 微软 RDP</button>
+        </div>
+      </div>` : ''}
       <div class="hero-banner ${dev.online ? '' : 'offline'} ${dev.isNas ? 'nas-theme' : ''}" id="heroConnect">
         <div class="hero-orb"></div>
         <div class="hero-ring"></div>
@@ -249,7 +265,7 @@ function renderDeviceDetail() {
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
             <rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/>
           </svg>
-          ${dev.isNas ? `HTTPS ${nasPorts.https}` : '游戏串流'}
+          ${dev.isNas ? `HTTPS ${nasPorts.https}` : 'Apollo 配对'}
         </button>
       </div>
     </div>
@@ -483,6 +499,16 @@ function renderDeviceDetail() {
 
   document.getElementById('btnPower').addEventListener('click', openPowerModal);
 
+  panel.querySelectorAll('[data-cmode]').forEach((btn) => {
+    btn.addEventListener('click', async () => {
+      const m = btn.dataset.cmode;
+      if (!appData.config) appData.config = {};
+      appData.config.default_connect_mode = m;
+      await window.eriiApi.saveMeta({ default_connect_mode: m });
+      renderDeviceDetail();
+    });
+  });
+
   document.getElementById('heroConnect').addEventListener('click', async () => {
     if (!dev.online) {
       if (dev.mac) {
@@ -495,9 +521,20 @@ function renderDeviceDetail() {
     if (dev.isNas) {
       await window.eriiApi.openUrl(`http://${dev.ipv4}:${nasPorts.http}`);
       toast('正在打开 NAS 后台...');
+    } else if (connectMode === 'webrtc') {
+      await window.eriiApi.connectWebRtc(dev.ipv4, dev.displayName);
+      toast(`正在建立 WebRTC 极速控屏连接：${dev.displayName}...`);
+    } else if (connectMode === 'apollo') {
+      const res = await window.eriiApi.connectApollo(dev.ipv4);
+      if (res && !res.ok && res.notFound) {
+        toast('未检测到 Moonlight-Qt，正在后台为您自动静默安装...');
+        window.eriiApi.installMoonlightNow();
+      } else {
+        toast(`正在通过 Apollo + Moonlight 4K 串流 ${dev.displayName}...`);
+      }
     } else {
       await window.eriiApi.connectRdp(dev.ipv4, dev.hostname);
-      toast(`正在通过 RDP 连接 ${dev.displayName}...`);
+      toast(`正在通过微软 RDP 连接 ${dev.displayName}...`);
     }
   });
 
@@ -760,26 +797,25 @@ function renderDeviceDetail() {
       toast(`正在打开 ${url}`);
       return;
     }
-    const res = await window.eriiApi.connectMoonlight(dev.ipv4);
-    if (!res.ok && res.notFound) {
-      showModal(`
-        <h3 class="modal-title">未检测到 Moonlight 客户端</h3>
-        <div style="font-size:13px;color:var(--text-sub);line-height:1.6;">
-          高帧率打游戏需要本机安装开源的 Moonlight 客户端。安装后在 Moonlight 里添加主机 <b>${escapeHtml(dev.ipv4)}</b> 即可一键串流。
-        </div>
-        <div class="modal-actions">
-          <button class="btn-sec" onclick="closeModal()">取消</button>
-          <button class="btn-primary" id="dlMoonlight">前往下载 Moonlight</button>
-        </div>
-      `);
-      document.getElementById('dlMoonlight').addEventListener('click', () => {
-        window.eriiApi.openUrl('https://github.com/moonlight-stream/moonlight-qt/releases/latest');
-        closeModal();
-      });
-    } else {
-      navigator.clipboard.writeText(dev.ipv4);
-      toast(`已启动 Moonlight（主机 IP ${dev.ipv4} 已复制到剪贴板）`);
-    }
+    showModal(`
+      <h3 class="modal-title">免网页提交 Apollo 配对 PIN · ${escapeHtml(dev.displayName)}</h3>
+      <div class="form-row">
+        <label>输入 Moonlight / Artemis 屏幕上显示的 4 位配对 PIN 码</label>
+        <input class="input" id="apolloPinIn" maxlength="4" placeholder="例如 1234" />
+        <div class="hint">自动走 17988 加密通道向目标电脑 Apollo 提交配对，无需进 47990 网页或输密码。</div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-sec" onclick="closeModal()">取消</button>
+        <button class="btn-primary" id="submitPinBtn">一键完成配对</button>
+      </div>
+    `);
+    document.getElementById('submitPinBtn').addEventListener('click', async () => {
+      const pin = document.getElementById('apolloPinIn').value.trim();
+      if (!/^\d{4}$/.test(pin)) return toast('请输入 4 位数字 PIN 码');
+      const r = await window.eriiApi.apolloPairPeer(dev.ipv4, pin);
+      if (r && r.ok) { toast('✅ Apollo 配对成功！切换到「Apollo 4K高刷」即可串流'); closeModal(); }
+      else toast((r && r.error) || '配对失败');
+    });
   });
 
   document.getElementById('toolTerminal').addEventListener('click', () => {
@@ -1030,7 +1066,29 @@ function renderSettings() {
       </div>
       <div class="form-row switch-row">
         <div>
-          <label style="margin:0;">现代版远程桌面客户端（窗口拖拽动态重设分辨率）</label>
+          <label style="margin:0;">Apollo 被控端（可选：SudoVDA 虚拟显示器 + 4K 120Hz 硬件编码）</label>
+          <div class="hint">${appData.apolloReady
+            ? '✅ 已安装并自动初始化凭证，可直接被控 4K 高刷串流'
+            : (appData.apolloState === 'installing'
+              ? '⏳ 正在后台静默下载安装 Apollo...'
+              : '未安装（若使用 Apollo 4K 高刷模式可点击右侧一键安装）')}</div>
+        </div>
+        ${appData.apolloReady ? '' : '<button class="subtle-btn" id="btnInstApollo">一键安装</button>'}
+      </div>
+      <div class="form-row switch-row">
+        <div>
+          <label style="margin:0;">Moonlight-Qt 控制端（可选：4K 120Hz 硬件解码串流）</label>
+          <div class="hint">${appData.moonlightReady
+            ? '✅ 已安装就绪，Apollo 模式下可直接点击进入 4K 桌面'
+            : (appData.moonlightState === 'installing'
+              ? '⏳ 正在后台静默下载安装 Moonlight-Qt...'
+              : '未安装（若使用 Apollo 4K 高刷模式可点击右侧一键安装）')}</div>
+        </div>
+        ${appData.moonlightReady ? '' : '<button class="subtle-btn" id="btnInstMoonlight">一键安装</button>'}
+      </div>
+      <div class="form-row switch-row">
+        <div>
+          <label style="margin:0;">现代版远程桌面客户端（微软 RDP 模式窗口拖拽动态分辨率）</label>
           <div class="hint">${appData.msrdcReady
             ? '✅ 已安装 Microsoft Remote Desktop (msrdc.exe)，窗口调整大小自动重设远端分辨率'
             : (appData.msrdcState === 'installing'
@@ -1089,6 +1147,21 @@ function renderSettings() {
       </div>
     </div>
   `;
+
+  const btnInstApollo = document.getElementById('btnInstApollo');
+  if (btnInstApollo) {
+    btnInstApollo.addEventListener('click', () => {
+      toast('正在后台下载并静默安装 Apollo...');
+      window.eriiApi.installApolloNow();
+    });
+  }
+  const btnInstMoon = document.getElementById('btnInstMoonlight');
+  if (btnInstMoon) {
+    btnInstMoon.addEventListener('click', () => {
+      toast('正在后台下载并静默安装 Moonlight-Qt...');
+      window.eriiApi.installMoonlightNow();
+    });
+  }
 
   document.getElementById('btnOpenShareDir').addEventListener('click', () => {
     window.eriiApi.openShareDir();
@@ -1229,6 +1302,10 @@ window.refreshPeers = refreshPeers;
       else if (s.stage === 'downloading') toast(`正在同步新版本... ${s.percent}%`);
       else if (s.stage === 'installing') toast(`新版本 v${s.version} 校验通过，即将静默升级并重启`);
       else if (s.stage === 'failed') toast('局域网同步升级失败，请检查日志');
+      else if (s.stage === 'apollo-installing') toast('正在后台自动静默安装 Apollo（含虚拟显示器）...');
+      else if (s.stage === 'apollo-ready') { appData.apolloReady = true; toast('✅ Apollo 被控端已自动安装并初始化完成！'); }
+      else if (s.stage === 'moonlight-installing') toast('正在后台自动静默安装 Moonlight-Qt 控制端...');
+      else if (s.stage === 'moonlight-ready') { appData.moonlightReady = true; toast('✅ Moonlight-Qt 控制端已自动安装就绪！'); }
       else if (s.stage === 'msrdc-installing') toast('正在后台自动安装微软现代版远程桌面（支持窗口动态分辨率）...');
       else if (s.stage === 'msrdc-ready') {
         appData.msrdcReady = true;

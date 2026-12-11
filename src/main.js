@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut, powerMonitor } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut, powerMonitor, desktopCapturer } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -27,6 +27,240 @@ let manualStoppingEngine = false;
 let engineRestartAttempts = 0;
 let engineRestartTimer = null;
 let controlServerRetryCount = 0;
+let rtcHostWin = null;
+let inputAgentProc = null;
+const rtcPendingOffers = new Map();
+const rtcViewerTargets = new Map();
+let apolloInstallState = 'unknown';
+let moonlightInstallState = 'unknown';
+
+function ensureInputAgent() {
+  if (inputAgentProc && !inputAgentProc.killed) return inputAgentProc;
+  const scriptPath = path.join(__dirname, 'input-agent.ps1');
+  if (!fs.existsSync(scriptPath)) return null;
+  inputAgentProc = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+    windowsHide: true,
+    stdio: ['pipe', 'ignore', 'ignore']
+  });
+  inputAgentProc.on('exit', () => { inputAgentProc = null; });
+  return inputAgentProc;
+}
+
+function stopInputAgent() {
+  if (inputAgentProc) {
+    try { inputAgentProc.kill(); } catch {}
+    inputAgentProc = null;
+  }
+}
+
+function ensureRtcHostWindow() {
+  return new Promise((resolve) => {
+    if (rtcHostWin && !rtcHostWin.isDestroyed()) return resolve(rtcHostWin);
+    rtcHostWin = new BrowserWindow({
+      width: 320,
+      height: 240,
+      show: false,
+      webPreferences: {
+        preload: path.join(__dirname, 'rtc-preload.js'),
+        contextIsolation: true,
+        nodeIntegration: false,
+        backgroundThrottling: false
+      }
+    });
+    rtcHostWin.loadFile(path.join(__dirname, 'rtc-host.html'));
+    rtcHostWin.webContents.once('did-finish-load', () => resolve(rtcHostWin));
+    rtcHostWin.on('closed', () => { rtcHostWin = null; stopInputAgent(); });
+  });
+}
+
+function stopRtcHostSession() {
+  if (rtcHostWin && !rtcHostWin.isDestroyed()) {
+    try { rtcHostWin.webContents.send('rtc-host-stop'); } catch {}
+    try { rtcHostWin.close(); } catch {}
+    rtcHostWin = null;
+  }
+  stopInputAgent();
+}
+
+function getDerivedApolloCreds(cfg) {
+  const name = (cfg && cfg.network_name ? cfg.network_name : '').trim();
+  const secret = (cfg && cfg.network_secret ? cfg.network_secret : '').trim();
+  if (!name || !secret) return null;
+  const h = crypto.createHash('sha256').update(`${name}:${secret}:erii-apollo-v1`).digest('hex').slice(0, 12);
+  return { user: 'erii', pass: `Erii!${h}` };
+}
+
+function findApolloExeGlobal() {
+  const candidates = [
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Apollo', 'sunshine.exe'),
+    path.join(process.env.ProgramFiles || 'C:\\Program Files', 'Sunshine', 'sunshine.exe'),
+    'D:\\Apollo\\sunshine.exe',
+    'C:\\Apollo\\sunshine.exe'
+  ];
+  for (const p of candidates) {
+    if (p && fs.existsSync(p)) return p;
+  }
+  return null;
+}
+
+function checkApolloRunning() {
+  return new Promise((resolve) => {
+    execFile('tasklist', ['/FI', 'IMAGENAME eq sunshine.exe', '/NH'], { windowsHide: true }, (err, stdout) => {
+      if (err) return resolve(false);
+      resolve(String(stdout).toLowerCase().includes('sunshine.exe'));
+    });
+  });
+}
+
+function submitApolloPinLocal(pin, user, pass) {
+  return new Promise((resolve) => {
+    const payload = JSON.stringify({ pin: String(pin || '').trim(), name: 'EriiRemote-Client' });
+    const auth = Buffer.from(`${user}:${pass}`).toString('base64');
+    const req = https.request({
+      hostname: '127.0.0.1',
+      port: 47990,
+      path: '/api/pin',
+      method: 'POST',
+      rejectUnauthorized: false,
+      timeout: 5000,
+      headers: {
+        'Authorization': `Basic ${auth}`,
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(payload)
+      }
+    }, (res) => {
+      let raw = '';
+      res.on('data', (c) => { raw += c; });
+      res.on('end', () => {
+        try {
+          const obj = JSON.parse(raw || '{}');
+          resolve({ ok: res.statusCode === 200 && obj.status !== false, status: res.statusCode, raw });
+        } catch {
+          resolve({ ok: res.statusCode === 200, status: res.statusCode, raw });
+        }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'Apollo 响应超时' }); });
+    req.on('error', (e) => resolve({ ok: false, error: String(e.message || e) }));
+    req.write(payload);
+    req.end();
+  });
+}
+
+function fetchLatestGithubAssetUrl(repo, nameRegex) {
+  return new Promise((resolve) => {
+    const req = https.get(`https://api.github.com/repos/${repo}/releases/latest`, {
+      timeout: 15000,
+      headers: { 'User-Agent': 'EriiRemote' }
+    }, (res) => {
+      let raw = '';
+      res.on('data', (c) => { raw += c; });
+      res.on('end', () => {
+        try {
+          const rel = JSON.parse(raw || '{}');
+          const assets = Array.isArray(rel.assets) ? rel.assets : [];
+          const hit = assets.find((a) => a && a.name && nameRegex.test(a.name) && a.browser_download_url);
+          resolve(hit ? { ok: true, url: hit.browser_download_url, name: hit.name } : { ok: false, error: '未匹配到安装包' });
+        } catch (e) {
+          resolve({ ok: false, error: String(e.message || e) });
+        }
+      });
+    });
+    req.on('timeout', () => { req.destroy(); resolve({ ok: false, error: 'GitHub API 超时' }); });
+    req.on('error', (e) => resolve({ ok: false, error: String(e.message || e) }));
+  });
+}
+
+async function ensureApolloCredsAndStart() {
+  const exe = findApolloExeGlobal();
+  if (!exe) return false;
+  const cfg = loadAppData().config;
+  const creds = getDerivedApolloCreds(cfg);
+  if (creds) {
+    const marker = path.join(app.getPath('userData'), 'apollo-creds-init.json');
+    let inited = '';
+    try { inited = JSON.parse(fs.readFileSync(marker, 'utf8')).sig || ''; } catch {}
+    const sig = `${creds.user}:${creds.pass}`;
+    if (inited !== sig) {
+      await new Promise((resolve) => {
+        execFile(exe, ['--creds', creds.user, creds.pass], { cwd: path.dirname(exe), windowsHide: true, timeout: 10000 }, () => resolve());
+      });
+      try { fs.writeFileSync(marker, JSON.stringify({ sig }), 'utf8'); } catch {}
+      writeLog('INFO', 'Auto-initialized Apollo credentials via --creds');
+    }
+  }
+  const running = await checkApolloRunning();
+  if (!running) {
+    try {
+      spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } catch {}
+  }
+  return true;
+}
+
+async function ensureApolloInstalled() {
+  if (findApolloExeGlobal()) {
+    apolloInstallState = 'installed';
+    await ensureApolloCredsAndStart();
+    return { ok: true, state: 'installed' };
+  }
+  if (apolloInstallState === 'installing') return { ok: false, state: 'installing' };
+  apolloInstallState = 'installing';
+  notifyRenderer('update-status', { stage: 'apollo-installing' });
+  try {
+    const asset = await fetchLatestGithubAssetUrl('ClassicOldSong/Apollo', /Apollo.*\.exe$/i);
+    if (!asset.ok) { apolloInstallState = 'failed'; return { ok: false, error: asset.error }; }
+    const dir = path.join(app.getPath('userData'), 'updates');
+    fs.mkdirSync(dir, { recursive: true });
+    const dest = path.join(dir, 'Apollo-Setup.exe');
+    const dl = await downloadFileWithRedirect(asset.url, dest);
+    if (!dl.ok) { apolloInstallState = 'failed'; return { ok: false, error: dl.error }; }
+    await new Promise((resolve) => { execFile(dest, ['/S'], { windowsHide: true, timeout: 180000 }, () => resolve()); });
+    try { fs.rmSync(dest, { force: true }); } catch {}
+    if (findApolloExeGlobal()) {
+      apolloInstallState = 'installed';
+      await ensureApolloCredsAndStart();
+      notifyRenderer('update-status', { stage: 'apollo-ready' });
+      return { ok: true, state: 'installed' };
+    }
+    apolloInstallState = 'failed';
+    return { ok: false, state: 'failed' };
+  } catch (e) {
+    apolloInstallState = 'failed';
+    return { ok: false, error: String(e.message || e) };
+  }
+}
+
+async function ensureMoonlightInstalled() {
+  if (findMoonlightExe()) {
+    moonlightInstallState = 'installed';
+    return { ok: true, state: 'installed' };
+  }
+  if (moonlightInstallState === 'installing') return { ok: false, state: 'installing' };
+  moonlightInstallState = 'installing';
+  notifyRenderer('update-status', { stage: 'moonlight-installing' });
+  try {
+    const asset = await fetchLatestGithubAssetUrl('moonlight-stream/moonlight-qt', /MoonlightSetup-.*\.exe$/i);
+    if (!asset.ok) { moonlightInstallState = 'failed'; return { ok: false, error: asset.error }; }
+    const dir = path.join(app.getPath('userData'), 'updates');
+    fs.mkdirSync(dir, { recursive: true });
+    const dest = path.join(dir, 'Moonlight-Setup.exe');
+    const dl = await downloadFileWithRedirect(asset.url, dest);
+    if (!dl.ok) { moonlightInstallState = 'failed'; return { ok: false, error: dl.error }; }
+    await new Promise((resolve) => { execFile(dest, ['/VERYSILENT', '/NORESTART'], { windowsHide: true, timeout: 180000 }, () => resolve()); });
+    try { fs.rmSync(dest, { force: true }); } catch {}
+    if (findMoonlightExe()) {
+      moonlightInstallState = 'installed';
+      notifyRenderer('update-status', { stage: 'moonlight-ready' });
+      return { ok: true, state: 'installed' };
+    }
+    moonlightInstallState = 'failed';
+    return { ok: false, state: 'failed' };
+  } catch (e) {
+    moonlightInstallState = 'failed';
+    return { ok: false, error: String(e.message || e) };
+  }
+}
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -431,6 +665,77 @@ function startControlServer() {
       const st = fs.statSync(p);
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size });
       fs.createReadStream(p).pipe(res);
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rtc/offer') {
+      let raw = '';
+      req.on('data', (c) => { if (raw.length < 512 * 1024) raw += c; });
+      req.on('end', async () => {
+        let body = {};
+        try { body = JSON.parse(raw || '{}'); } catch {}
+        if (!body.sdp) return sendJson(400, { ok: false, error: 'missing sdp' });
+        try {
+          const win = await ensureRtcHostWindow();
+          ensureInputAgent();
+          const reqId = `rtc_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+          const timer = setTimeout(() => {
+            if (rtcPendingOffers.has(reqId)) {
+              rtcPendingOffers.delete(reqId);
+              sendJson(504, { ok: false, error: 'WebRTC 握手超时' });
+            }
+          }, 12000);
+          rtcPendingOffers.set(reqId, (ans) => {
+            clearTimeout(timer);
+            sendJson(ans && ans.ok ? 200 : 500, ans || { ok: false, error: 'empty answer' });
+          });
+          win.webContents.send('rtc-host-offer', {
+            reqId,
+            sdp: body.sdp,
+            type: body.type || 'offer',
+            maxWidth: body.maxWidth || 1920,
+            maxFps: body.maxFps || 60
+          });
+        } catch (e) {
+          sendJson(500, { ok: false, error: String(e.message || e) });
+        }
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/rtc/stop') {
+      stopRtcHostSession();
+      return sendJson(200, { ok: true });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/apollo/status') {
+      checkApolloRunning().then((running) => {
+        sendJson(200, {
+          ok: true,
+          installed: Boolean(findApolloExeGlobal()),
+          running,
+          webPort: 47990,
+          streamPort: 47989
+        });
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/apollo/pair') {
+      let raw = '';
+      req.on('data', (c) => { if (raw.length < 8192) raw += c; });
+      req.on('end', async () => {
+        let body = {};
+        try { body = JSON.parse(raw || '{}'); } catch {}
+        const pin = String(body.pin || '').trim();
+        if (!/^\d{4}$/.test(pin)) return sendJson(400, { ok: false, error: 'PIN 码必须为 4 位数字' });
+        const derived = getDerivedApolloCreds(data.config);
+        const user = (data.config.apollo_user || (derived && derived.user) || '').trim();
+        const pass = (data.config.apollo_pass || (derived && derived.pass) || '').trim();
+        if (!user || !pass) return sendJson(400, { ok: false, error: '请先配置局域网密钥' });
+        const r = await submitApolloPinLocal(pin, user, pass);
+        return sendJson(r.ok ? 200 : 500, r);
+      });
       return;
     }
 
@@ -1500,6 +1805,7 @@ app.whenReady().then(async () => {
   registerBossKeyShortcut(loadAppData().config);
   ensureRdpSigningCert().catch(() => {});
   ensureMsrdcInstalled().catch(() => {});
+  if (findApolloExeGlobal()) ensureApolloCredsAndStart().catch(() => {});
   await startEasyTierEngine(false);
   // Main-process 60s lightweight watchdog: peer discovery, LAN update check, and dead-tunnel self-healing
   setInterval(async () => {
@@ -1532,6 +1838,7 @@ app.whenReady().then(async () => {
 
 app.on('before-quit', () => {
   isQuitting = true;
+  stopRtcHostSession();
   if (easytierProc) {
     try { easytierProc.kill(); } catch {}
   }
@@ -1558,6 +1865,10 @@ ipcMain.handle('get-app-data', () => {
   d.logFile = getLogFilePath();
   d.msrdcReady = Boolean(findMsrdcExe());
   d.msrdcState = d.msrdcReady ? 'installed' : msrdcInstallState;
+  d.apolloReady = Boolean(findApolloExeGlobal());
+  d.apolloState = d.apolloReady ? 'installed' : apolloInstallState;
+  d.moonlightReady = Boolean(findMoonlightExe());
+  d.moonlightState = d.moonlightReady ? 'installed' : moonlightInstallState;
   return d;
 });
 
@@ -1578,6 +1889,7 @@ ipcMain.handle('save-meta', (_e, patch) => {
   if (patch.favorites) data.favorites = patch.favorites;
   if (patch.quickLaunches) data.quickLaunches = patch.quickLaunches;
   if (patch.knownDevices) data.knownDevices = patch.knownDevices;
+  if (patch.default_connect_mode) data.config.default_connect_mode = patch.default_connect_mode;
   saveAppData(data);
   return { ok: true };
 });
@@ -1865,6 +2177,77 @@ function syncHostsEntries(entries) {
     return false;
   }
 }
+
+ipcMain.handle('connect-webrtc', (_e, { ip, hostname }) => {
+  if (!ip) return { ok: false, error: '无效 IP' };
+  const viewer = new BrowserWindow({
+    width: 1280,
+    height: 760,
+    minWidth: 640,
+    minHeight: 400,
+    title: `Erii WebRTC · ${hostname || ip}`,
+    icon: getAssetPath('icon.png'),
+    backgroundColor: '#0b0f19',
+    autoHideMenuBar: true,
+    webPreferences: {
+      preload: path.join(__dirname, 'rtc-preload.js'),
+      contextIsolation: true,
+      nodeIntegration: false
+    }
+  });
+  rtcViewerTargets.set(viewer.webContents.id, { ip, name: hostname || ip });
+  viewer.on('closed', () => rtcViewerTargets.delete(viewer.webContents.id));
+  viewer.loadFile(path.join(__dirname, 'rtc-viewer.html'));
+  return { ok: true, target: ip, client: 'webrtc' };
+});
+
+ipcMain.handle('connect-apollo', (_e, { ip }) => {
+  if (!ip) return { ok: false, error: '无效 IP' };
+  const exe = findMoonlightExe();
+  if (!exe) {
+    return { ok: false, notFound: true, error: '未检测到 Moonlight-Qt 客户端' };
+  }
+  spawn(exe, ['stream', ip, 'Desktop'], { detached: true, stdio: 'ignore' }).unref();
+  return { ok: true, target: ip, client: 'apollo-moonlight' };
+});
+
+ipcMain.handle('rtc-get-screen-source', async () => {
+  const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } });
+  return sources && sources[0] ? { id: sources[0].id, name: sources[0].name } : null;
+});
+ipcMain.on('rtc-host-answer', (_e, { reqId, payload }) => {
+  const cb = rtcPendingOffers.get(reqId);
+  if (cb) { rtcPendingOffers.delete(reqId); cb(payload); }
+});
+ipcMain.on('rtc-host-input', (_e, cmd) => {
+  const proc = ensureInputAgent();
+  if (proc && proc.stdin && !proc.stdin.destroyed && typeof cmd === 'string') {
+    try { proc.stdin.write(cmd + '\n'); } catch {}
+  }
+});
+ipcMain.handle('rtc-viewer-target', (e) => rtcViewerTargets.get(e.sender.id) || { ip: '', name: '' });
+ipcMain.handle('rtc-send-offer', async (_e, { ip, offer }) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false, error: '请先配置局域网密钥' };
+  const res = await httpJsonRequest(ip, 'POST', '/api/rtc/offer', offer, token, 15000);
+  if (res.status === 200 && res.data && res.data.ok) return res.data;
+  return { ok: false, error: (res.data && res.data.error) || res.error || 'WebRTC 握手失败（请确认目标电脑已升级至 v3.0+）' };
+});
+ipcMain.handle('rtc-stop-peer', async (_e, ip) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false };
+  await httpJsonRequest(ip, 'POST', '/api/rtc/stop', {}, token, 3000);
+  return { ok: true };
+});
+ipcMain.handle('apollo-pair-peer', async (_e, { ip, pin }) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false, error: '请先配置局域网密钥' };
+  const res = await httpJsonRequest(ip, 'POST', '/api/apollo/pair', { pin }, token, 6000);
+  if (res.status === 200 && res.data && res.data.ok) return { ok: true };
+  return { ok: false, error: (res.data && res.data.error) || res.error || '配对失败' };
+});
+ipcMain.handle('install-apollo-now', () => ensureApolloInstalled());
+ipcMain.handle('install-moonlight-now', () => ensureMoonlightInstalled());
 
 ipcMain.handle('connect-rdp', async (_e, payload) => {
   const ip = typeof payload === 'string' ? payload : (payload && payload.ip);

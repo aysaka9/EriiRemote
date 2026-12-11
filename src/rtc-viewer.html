@@ -1,0 +1,257 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<title>Erii 远程 · WebRTC 极速控屏</title>
+<style>
+  * { box-sizing: border-box; user-select: none; }
+  html, body { margin: 0; padding: 0; width: 100%; height: 100%; background: #0b0f19; overflow: hidden; font-family: "Segoe UI", "Microsoft YaHei", sans-serif; color: #fff; }
+  #stage { position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center; }
+  #remoteVideo { max-width: 100%; max-height: 100%; width: 100%; height: 100%; object-fit: contain; background: #000; cursor: default; }
+  .toolbar {
+    position: fixed; top: 10px; left: 50%; transform: translateX(-50%);
+    display: flex; align-items: center; gap: 8px; padding: 6px 12px;
+    background: rgba(15, 23, 42, 0.82); backdrop-filter: blur(12px);
+    border: 1px solid rgba(255,255,255,0.14); border-radius: 999px;
+    font-size: 12px; z-index: 20; transition: opacity .2s;
+  }
+  .toolbar:hover { opacity: 1 !important; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }
+  .dot.on { background: #22c55e; }
+  .tbtn {
+    border: none; background: rgba(255,255,255,0.1); color: #fff; padding: 4px 10px;
+    border-radius: 999px; font-size: 12px; cursor: pointer;
+  }
+  .tbtn:hover { background: rgba(255,255,255,0.2); }
+  .tbtn.danger { background: rgba(220,38,38,0.85); }
+  .select {
+    background: rgba(255,255,255,0.12); color: #fff; border: none; border-radius: 999px;
+    padding: 4px 8px; font-size: 12px; outline: none;
+  }
+  .select option { color: #111; }
+  #statusMask {
+    position: fixed; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center;
+    background: rgba(11,15,25,0.9); z-index: 15; gap: 10px; font-size: 14px; color: #cbd5e1;
+  }
+</style>
+</head>
+<body>
+<div class="toolbar" id="toolbar">
+  <span class="dot" id="connDot"></span>
+  <span id="hostLabel">连接中...</span>
+  <span id="statsLabel" style="color:#94a3b8;">-- FPS</span>
+  <select class="select" id="presetSel">
+    <option value="1920x60">1080P · 60fps</option>
+    <option value="1920x30">1080P · 30fps</option>
+    <option value="1280x30">720P · 30fps</option>
+    <option value="2560x60">2K · 60fps</option>
+  </select>
+  <button class="tbtn" id="btnAudio">🔊 声音开</button>
+  <button class="tbtn" id="btnTypeText">⌨️ 中文输入</button>
+  <button class="tbtn" id="btnScreenOff">🖤 隐私息屏</button>
+  <button class="tbtn" id="btnFull">⛶ 全屏</button>
+  <button class="tbtn danger" id="btnDisc">断开</button>
+</div>
+<div id="textBar" style="display:none;position:fixed;bottom:18px;left:50%;transform:translateX(-50%);background:rgba(15,23,42,0.92);border:1px solid rgba(255,255,255,0.18);border-radius:12px;padding:8px 10px;z-index:25;gap:8px;align-items:center;">
+  <input id="textInput" type="text" placeholder="输入中文或任意文本，回车直接上屏到远端..." style="width:320px;padding:6px 10px;border-radius:8px;border:none;outline:none;font-size:13px;" />
+  <button class="tbtn" id="btnSendText">发送</button>
+  <button class="tbtn" id="btnCloseText">✕</button>
+</div>
+<div id="statusMask"><div id="statusMsg">正在建立 WebRTC 硬件加密直连...</div></div>
+<div id="stage">
+  <video id="remoteVideo" autoplay playsinline></video>
+</div>
+
+<script>
+let target = null;
+let pc = null;
+let dc = null;
+let statsTimer = null;
+let lastFrames = 0;
+let lastTs = 0;
+
+function sendCmd(str) {
+  if (dc && dc.readyState === 'open') {
+    try { dc.send(str); } catch {}
+  }
+}
+
+function getNormPos(e) {
+  const v = document.getElementById('remoteVideo');
+  const rect = v.getBoundingClientRect();
+  const vw = v.videoWidth || rect.width;
+  const vh = v.videoHeight || rect.height;
+  const scale = Math.min(rect.width / vw, rect.height / vh);
+  const drawW = vw * scale;
+  const drawH = vh * scale;
+  const offX = rect.left + (rect.width - drawW) / 2;
+  const offY = rect.top + (rect.height - drawH) / 2;
+  const nx = Math.max(0, Math.min(1, (e.clientX - offX) / drawW));
+  const ny = Math.max(0, Math.min(1, (e.clientY - offY) / drawH));
+  return [nx.toFixed(4), ny.toFixed(4)];
+}
+
+async function connect() {
+  if (!target) return;
+  const [wStr, fpsStr] = document.getElementById('presetSel').value.split('x');
+  document.getElementById('statusMask').style.display = 'flex';
+  document.getElementById('statusMsg').textContent = `正在与 ${target.name} (${target.ip}) 握手...`;
+  document.getElementById('connDot').className = 'dot';
+
+  if (pc) { try { pc.close(); } catch {} pc = null; }
+  pc = new RTCPeerConnection({ iceServers: [] });
+  dc = pc.createDataChannel('input', { ordered: true });
+  pc.addTransceiver('video', { direction: 'recvonly' });
+  pc.addTransceiver('audio', { direction: 'recvonly' });
+
+  pc.ontrack = (ev) => {
+    const v = document.getElementById('remoteVideo');
+    v.srcObject = ev.streams[0];
+    document.getElementById('statusMask').style.display = 'none';
+    document.getElementById('connDot').className = 'dot on';
+  };
+
+  pc.onconnectionstatechange = () => {
+    if (!pc) return;
+    if (pc.connectionState === 'failed' || pc.connectionState === 'disconnected') {
+      document.getElementById('connDot').className = 'dot';
+      document.getElementById('statusMask').style.display = 'flex';
+      document.getElementById('statusMsg').textContent = '连接已断开，可切换画质重连';
+    }
+  };
+
+  const offer = await pc.createOffer();
+  await pc.setLocalDescription(offer);
+  await new Promise((resolve) => {
+    if (pc.iceGatheringState === 'complete') return resolve();
+    const t = setTimeout(resolve, 1000);
+    pc.onicegatheringstatechange = () => {
+      if (pc && pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
+    };
+  });
+
+  const ans = await window.rtcBridge.sendOfferToPeer(target.ip, {
+    type: pc.localDescription.type,
+    sdp: pc.localDescription.sdp,
+    maxWidth: Number(wStr) || 1920,
+    maxFps: Number(fpsStr) || 60
+  });
+  if (!ans || !ans.ok) {
+    document.getElementById('statusMsg').textContent = (ans && ans.error) || '连接失败（请确认目标电脑运行 Erii远程-WebRTC）';
+    return;
+  }
+  await pc.setRemoteDescription({ type: ans.type || 'answer', sdp: ans.sdp });
+
+  clearInterval(statsTimer);
+  statsTimer = setInterval(async () => {
+    if (!pc) return;
+    const stats = await pc.getStats();
+    stats.forEach((r) => {
+      if (r.type === 'inbound-rtp' && r.kind === 'video') {
+        const now = performance.now();
+        if (lastTs > 0 && r.framesDecoded >= lastFrames) {
+          const fps = Math.round(((r.framesDecoded - lastFrames) * 1000) / Math.max(1, now - lastTs));
+          document.getElementById('statsLabel').textContent = `${r.frameWidth || ''}x${r.frameHeight || ''} · ${fps} FPS`;
+        }
+        lastFrames = r.framesDecoded || 0;
+        lastTs = now;
+      }
+    });
+  }, 1500);
+}
+
+const video = document.getElementById('remoteVideo');
+let lastMoveTs = 0;
+video.addEventListener('mousemove', (e) => {
+  const now = performance.now();
+  if (now - lastMoveTs < 14) return;
+  lastMoveTs = now;
+  const [nx, ny] = getNormPos(e);
+  sendCmd(`m|${nx}|${ny}`);
+});
+video.addEventListener('mousedown', (e) => {
+  e.preventDefault();
+  const [nx, ny] = getNormPos(e);
+  sendCmd(`md|${nx}|${ny}|${e.button}`);
+});
+video.addEventListener('mouseup', (e) => {
+  e.preventDefault();
+  const [nx, ny] = getNormPos(e);
+  sendCmd(`mu|${nx}|${ny}|${e.button}`);
+});
+video.addEventListener('contextmenu', (e) => e.preventDefault());
+video.addEventListener('wheel', (e) => {
+  e.preventDefault();
+  const delta = e.deltaY > 0 ? -120 : 120;
+  sendCmd(`w|${delta}`);
+}, { passive: false });
+
+window.addEventListener('keydown', (e) => {
+  if (e.target && (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT')) return;
+  e.preventDefault();
+  sendCmd(`kd|${e.keyCode}`);
+});
+window.addEventListener('keyup', (e) => {
+  if (e.target && (e.target.tagName === 'SELECT' || e.target.tagName === 'INPUT')) return;
+  e.preventDefault();
+  sendCmd(`ku|${e.keyCode}`);
+});
+
+function sendUnicodeText(txt) {
+  if (!txt) return;
+  const bytes = new TextEncoder().encode(txt);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  sendCmd('txt|' + btoa(bin));
+}
+
+document.getElementById('btnAudio').addEventListener('click', () => {
+  const v = document.getElementById('remoteVideo');
+  v.muted = !v.muted;
+  document.getElementById('btnAudio').textContent = v.muted ? '🔇 已静音' : '🔊 声音开';
+});
+
+document.getElementById('btnTypeText').addEventListener('click', () => {
+  const bar = document.getElementById('textBar');
+  const show = bar.style.display === 'none';
+  bar.style.display = show ? 'flex' : 'none';
+  if (show) document.getElementById('textInput').focus();
+});
+document.getElementById('btnCloseText').addEventListener('click', () => {
+  document.getElementById('textBar').style.display = 'none';
+});
+function flushTextInput() {
+  const inp = document.getElementById('textInput');
+  const val = inp.value;
+  if (val) { sendUnicodeText(val); inp.value = ''; }
+}
+document.getElementById('btnSendText').addEventListener('click', flushTextInput);
+document.getElementById('textInput').addEventListener('keydown', (e) => {
+  if (e.key === 'Enter') { e.preventDefault(); flushTextInput(); }
+});
+
+document.getElementById('presetSel').addEventListener('change', () => connect());
+document.getElementById('btnFull').addEventListener('click', () => {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen().catch(() => {});
+  else document.exitFullscreen().catch(() => {});
+});
+document.getElementById('btnScreenOff').addEventListener('click', () => {
+  if (target) window.rtcBridge.remotePower(target.ip, 'screen_off');
+});
+document.getElementById('btnDisc').addEventListener('click', () => {
+  if (target) window.rtcBridge.stopPeerSession(target.ip);
+  window.close();
+});
+window.addEventListener('beforeunload', () => {
+  if (target) window.rtcBridge.stopPeerSession(target.ip);
+});
+
+(async () => {
+  target = await window.rtcBridge.getViewerTarget();
+  document.getElementById('hostLabel').textContent = `${target.name} (${target.ip})`;
+  document.title = `Erii WebRTC · ${target.name}`;
+  connect();
+})();
+</script>
+</body>
+</html>
