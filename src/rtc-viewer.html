@@ -13,14 +13,14 @@
     display: flex; align-items: center; gap: 8px; padding: 6px 12px;
     background: rgba(15, 23, 42, 0.82); backdrop-filter: blur(12px);
     border: 1px solid rgba(255,255,255,0.14); border-radius: 999px;
-    font-size: 12px; z-index: 20; transition: opacity .2s;
+    font-size: 12px; z-index: 20; transition: opacity .2s; white-space: nowrap;
   }
   .toolbar:hover { opacity: 1 !important; }
-  .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #f59e0b; flex-shrink: 0; }
   .dot.on { background: #22c55e; }
   .tbtn {
     border: none; background: rgba(255,255,255,0.1); color: #fff; padding: 4px 10px;
-    border-radius: 999px; font-size: 12px; cursor: pointer;
+    border-radius: 999px; font-size: 12px; cursor: pointer; white-space: nowrap; flex-shrink: 0;
   }
   .tbtn:hover { background: rgba(255,255,255,0.2); }
   .tbtn.danger { background: rgba(220,38,38,0.85); }

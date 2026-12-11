@@ -2403,8 +2403,34 @@ ipcMain.handle('connect-apollo', async (_e, { ip, hostname }) => {
 });
 
 ipcMain.handle('rtc-get-screen-source', async () => {
-  const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 1, height: 1 } });
-  return sources && sources[0] ? { id: sources[0].id, name: sources[0].name } : null;
+  const tryGet = async () => {
+    try {
+      const sources = await desktopCapturer.getSources({ types: ['screen'], thumbnailSize: { width: 0, height: 0 } });
+      if (sources && sources.length > 0) return { ok: true, id: sources[0].id, name: sources[0].name };
+    } catch (e) {
+      writeLog('WARN', `desktopCapturer failed: ${e.message || e}`);
+    }
+    return null;
+  };
+
+  let hit = await tryGet();
+  if (hit) return hit;
+
+  // If the host PC was previously connected via RDP and disconnected, Windows leaves the session headless.
+  // Re-attach the active user session to the physical console via tscon (requires Admin, which EriiRemote has).
+  try {
+    const ps = "$s = (quser 2>$null | Select-String -Pattern 'Disc|Active' | Select-Object -First 1); if($s){ $parts = ($s.ToString().Trim() -split '\\s+'); $id = $parts | Where-Object { $_ -match '^\\d+$' } | Select-Object -First 1; if($id){ tscon $id /dest:console 2>$null } }";
+    await new Promise((r) => execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 4000 }, () => r()));
+    await new Promise((r) => setTimeout(r, 700));
+  } catch {}
+
+  hit = await tryGet();
+  if (hit) return hit;
+
+  return {
+    ok: false,
+    error: '目标电脑当前无可用桌面画面（常见原因：1. 目标机正处于锁屏界面；2. 此前用微软 RDP 连接后断开导致桌面会话挂起；3. 目标机未接显示器且未装虚拟屏）。建议先解锁目标机，或切到「Apollo 4K高刷 / 微软 RDP」连接。'
+  };
 });
 ipcMain.on('rtc-host-answer', (_e, { reqId, payload }) => {
   const cb = rtcPendingOffers.get(reqId);

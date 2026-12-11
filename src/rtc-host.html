@@ -22,7 +22,7 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
     cleanup();
     const src = await window.rtcBridge.getScreenSourceId();
     if (!src || !src.id) {
-      return window.rtcBridge.sendAnswer(reqId, { ok: false, error: '无法捕获被控端屏幕' });
+      return window.rtcBridge.sendAnswer(reqId, { ok: false, error: (src && src.error) || '无法捕获被控端屏幕' });
     }
     const w = Math.min(Math.max(Number(maxWidth) || 1920, 640), 3840);
     const fps = Math.min(Math.max(Number(maxFps) || 60, 10), 60);
