@@ -95,6 +95,110 @@ function stopRtcHostSession() {
   stopInputAgent();
 }
 
+function getApolloConfigDir() {
+  const exe = findApolloExeGlobal();
+  if (!exe) return null;
+  const dir = path.join(path.dirname(exe), 'config');
+  return fs.existsSync(dir) ? dir : null;
+}
+
+function getLocalMoonlightIdentity() {
+  return new Promise((resolve) => {
+    const ps = [
+      '$p = "HKCU:\\Software\\Moonlight Game Streaming Project\\Moonlight"',
+      'if (-not (Test-Path $p)) { Write-Output "{}"; exit 0 }',
+      '$item = Get-ItemProperty -Path $p -ErrorAction SilentlyContinue',
+      '$uid = [string]$item.uniqueid',
+      '$certRaw = $item.certificate',
+      '$certStr = ""',
+      'if ($certRaw -is [byte[]]) { $certStr = [System.Text.Encoding]::UTF8.GetString($certRaw) } elseif ($certRaw) { $certStr = [string]$certRaw }',
+      '@{ uniqueid = $uid; cert = $certStr } | ConvertTo-Json -Compress'
+    ].join('; ');
+    execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 6000 }, (_err, stdout) => {
+      try {
+        const obj = JSON.parse(String(stdout || '{}').trim() || '{}');
+        if (obj && obj.cert && obj.cert.includes('BEGIN CERTIFICATE')) {
+          return resolve({ ok: true, uniqueid: obj.uniqueid || '', cert: obj.cert });
+        }
+      } catch {}
+      resolve({ ok: false });
+    });
+  });
+}
+
+function registerMoonlightHostInRegistry(ip, hostname, uuid, srvcertPem) {
+  return new Promise((resolve) => {
+    const tmpCert = path.join(app.getPath('userData'), 'tmp-srvcert.pem');
+    try { fs.writeFileSync(tmpCert, srvcertPem, 'utf8'); } catch { return resolve(false); }
+    const esc = (s) => String(s || '').replace(/'/g, "''");
+    const ps = [
+      '$base = "HKCU:\\Software\\Moonlight Game Streaming Project\\Moonlight\\hosts"',
+      'if (-not (Test-Path $base)) { New-Item -Path $base -Force | Out-Null }',
+      '$size = (Get-ItemProperty -Path $base -Name size -ErrorAction SilentlyContinue).size',
+      'if ($null -eq $size) { $size = 0 } else { $size = [int]$size }',
+      `$targetUuid = '${esc(uuid)}'`,
+      `$targetIp = '${esc(ip)}'`,
+      `$targetHost = '${esc(hostname || ip)}'`,
+      `$certBytes = [System.IO.File]::ReadAllBytes('${esc(tmpCert)}')`,
+      '$foundIdx = 0',
+      'for ($i = 1; $i -le $size; $i++) {',
+      '  $sub = Join-Path $base "$i"',
+      '  if (Test-Path $sub) {',
+      '    $u = (Get-ItemProperty -Path $sub -Name uuid -ErrorAction SilentlyContinue).uuid',
+      '    if ($u -eq $targetUuid) { $foundIdx = $i; break }',
+      '  }',
+      '}',
+      'if ($foundIdx -eq 0) { $size = $size + 1; $foundIdx = $size; Set-ItemProperty -Path $base -Name size -Value $size -Type DWord }',
+      '$sub = Join-Path $base "$foundIdx"',
+      'if (-not (Test-Path $sub)) { New-Item -Path $sub -Force | Out-Null }',
+      'Set-ItemProperty -Path $sub -Name hostname -Value $targetHost -Type String',
+      'Set-ItemProperty -Path $sub -Name uuid -Value $targetUuid -Type String',
+      'Set-ItemProperty -Path $sub -Name localaddress -Value $targetIp -Type String',
+      'Set-ItemProperty -Path $sub -Name manualaddress -Value $targetIp -Type String',
+      'Set-ItemProperty -Path $sub -Name srvcert -Value $certBytes -Type Binary',
+      'Write-Output "OK"'
+    ].join('; ');
+    execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 8000 }, (err, stdout) => {
+      try { fs.rmSync(tmpCert, { force: true }); } catch {}
+      resolve(!err && String(stdout || '').includes('OK'));
+    });
+  });
+}
+
+async function autoPairApolloWithPeer(ip, hostname) {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false };
+  let id = await getLocalMoonlightIdentity();
+  if (!id.ok) {
+    // First-time Moonlight run: trigger CLI once so Moonlight-Qt generates its own RSA client cert in Registry
+    const exe = findMoonlightExe();
+    if (exe) {
+      await new Promise((resolve) => {
+        execFile(exe, ['list', '127.0.0.1'], { windowsHide: true, timeout: 3500 }, () => resolve());
+      });
+      id = await getLocalMoonlightIdentity();
+    }
+  }
+  if (!id.ok) return { ok: false, reason: 'no-client-cert' };
+
+  const clientName = `EriiRemote-${(loadAppData().config.hostname || os.hostname()).trim()}`;
+  const clientUuid = crypto.createHash('md5').update(id.cert.trim()).digest('hex')
+    .replace(/^(.{8})(.{4})(.{4})(.{4})(.{12})$/, '$1-$2-$3-$4-$5').toUpperCase();
+
+  const res = await httpJsonRequest(ip, 'POST', '/api/apollo/auto-pair', {
+    name: clientName,
+    cert: id.cert,
+    uuid: clientUuid
+  }, token, 10000);
+
+  if (res.status !== 200 || !res.data || !res.data.ok || !res.data.uniqueid || !res.data.srvcert) {
+    return { ok: false };
+  }
+  await registerMoonlightHostInRegistry(ip, hostname || ip, res.data.uniqueid, res.data.srvcert);
+  writeLog('INFO', `Zero-PIN Apollo auto-pair succeeded with ${ip} (newlyAdded=${Boolean(res.data.newlyAdded)})`);
+  return { ok: true, newlyAdded: Boolean(res.data.newlyAdded) };
+}
+
 function getDerivedApolloCreds(cfg) {
   const name = (cfg && cfg.network_name ? cfg.network_name : '').trim();
   const secret = (cfg && cfg.network_secret ? cfg.network_secret : '').trim();
@@ -730,6 +834,68 @@ function startControlServer() {
           webPort: 47990,
           streamPort: 47989
         });
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/apollo/auto-pair') {
+      let raw = '';
+      req.on('data', (c) => { if (raw.length < 65536) raw += c; });
+      req.on('end', async () => {
+        let body = {};
+        try { body = JSON.parse(raw || '{}'); } catch {}
+        const clientCert = String(body.cert || '').trim();
+        const clientName = String(body.name || 'EriiRemote-Client').trim();
+        const clientUuid = String(body.uuid || crypto.randomUUID()).toUpperCase();
+        if (!clientCert.includes('BEGIN CERTIFICATE')) {
+          return sendJson(400, { ok: false, error: '无效的客户端证书' });
+        }
+        const cfgDir = getApolloConfigDir();
+        if (!cfgDir) return sendJson(404, { ok: false, error: '被控端尚未安装 Apollo' });
+        const statePath = path.join(cfgDir, 'sunshine_state.json');
+        const certPath = path.join(cfgDir, 'credentials', 'cacert.pem');
+        if (!fs.existsSync(statePath) || !fs.existsSync(certPath)) {
+          return sendJson(404, { ok: false, error: '被控端 Apollo 尚未初始化完成' });
+        }
+        try {
+          const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+          if (!state.root) state.root = {};
+          if (!Array.isArray(state.root.named_devices)) state.root.named_devices = [];
+          const norm = (s) => String(s || '').replace(/\r\n/g, '\n').trim();
+          const exists = state.root.named_devices.some((d) => norm(d.cert) === norm(clientCert));
+          let newlyAdded = false;
+          if (!exists) {
+            state.root.named_devices.push({
+              name: clientName,
+              cert: norm(clientCert) + '\n',
+              uuid: clientUuid,
+              perm: 119480064,
+              always_use_virtual_display: true,
+              allow_client_commands: true,
+              display_mode: '',
+              enable_legacy_ordering: false
+            });
+            fs.writeFileSync(statePath, JSON.stringify(state, null, 4), 'utf8');
+            newlyAdded = true;
+            writeLog('INFO', `Added zero-PIN Apollo client cert for ${clientName}, reloading Apollo...`);
+            const exe = findApolloExeGlobal();
+            if (exe) {
+              await new Promise((r) => execFile('taskkill', ['/F', '/IM', 'sunshine.exe'], { windowsHide: true }, () => r()));
+              await new Promise((r) => setTimeout(r, 600));
+              spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore', windowsHide: true }).unref();
+              await new Promise((r) => setTimeout(r, 1800));
+            }
+          }
+          const srvcert = fs.readFileSync(certPath, 'utf8');
+          return sendJson(200, {
+            ok: true,
+            uniqueid: state.root.uniqueid || '',
+            srvcert,
+            newlyAdded
+          });
+        } catch (e) {
+          return sendJson(500, { ok: false, error: String(e.message || e) });
+        }
       });
       return;
     }
@@ -2224,12 +2390,14 @@ ipcMain.handle('connect-webrtc', (_e, { ip, hostname }) => {
   return { ok: true, target: ip, client: 'webrtc' };
 });
 
-ipcMain.handle('connect-apollo', (_e, { ip }) => {
+ipcMain.handle('connect-apollo', async (_e, { ip, hostname }) => {
   if (!ip) return { ok: false, error: '无效 IP' };
   const exe = findMoonlightExe();
   if (!exe) {
     return { ok: false, notFound: true, error: '未检测到 Moonlight-Qt 客户端' };
   }
+  // Zero-PIN automatic bidirectional certificate pairing over 17988 before launching Moonlight stream!
+  await autoPairApolloWithPeer(ip, hostname).catch(() => {});
   spawn(exe, ['stream', ip, 'Desktop'], { detached: true, stdio: 'ignore' }).unref();
   return { ok: true, target: ip, client: 'apollo-moonlight' };
 });

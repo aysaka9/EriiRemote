@@ -525,12 +525,11 @@ function renderDeviceDetail() {
       await window.eriiApi.connectWebRtc(dev.ipv4, dev.displayName);
       toast(`正在建立 WebRTC 极速控屏连接：${dev.displayName}...`);
     } else if (connectMode === 'apollo') {
-      const res = await window.eriiApi.connectApollo(dev.ipv4);
+      toast(`正在免 PIN 自动校验证书并拉起 Apollo 4K 串流：${dev.displayName}...`);
+      const res = await window.eriiApi.connectApollo(dev.ipv4, dev.displayName);
       if (res && !res.ok && res.notFound) {
         toast('未检测到 Moonlight-Qt，正在后台为您自动静默安装...');
         window.eriiApi.installMoonlightNow();
-      } else {
-        toast(`正在通过 Apollo + Moonlight 4K 串流 ${dev.displayName}...`);
       }
     } else {
       await window.eriiApi.connectRdp(dev.ipv4, dev.hostname);
