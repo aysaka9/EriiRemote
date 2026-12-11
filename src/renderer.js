@@ -225,26 +225,40 @@ function renderDeviceDetail() {
           </svg>
           文件传输
         </button>
-        <button class="tool-btn" id="toolMoonlight">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-            <rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/>
-          </svg>
-          游戏串流 (Moonlight)
-        </button>
         <button class="tool-btn" id="toolTerminal">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
             <polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/>
           </svg>
-          终端 / 测速
+          远程终端
         </button>
-        <button class="tool-btn" id="toolCompanion">
+        <button class="tool-btn" id="toolPortMap">
           <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
-            <circle cx="12" cy="12" r="10"/><line x1="2" y1="12" x2="22" y2="12"/><path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z"/>
+            <path d="M4 12h16M14 6l6 6-6 6M10 18l-6-6 6-6"/>
           </svg>
-          ${dev.isNas ? `HTTPS ${nasPorts.https}` : '网页 / 伴侣'}
+          端口映射
+        </button>
+        <button class="tool-btn" id="toolClipboard">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="9" y="2" width="6" height="4" rx="1"/><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/>
+          </svg>
+          剪贴板
+        </button>
+        <button class="tool-btn" id="toolMoonlight">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2">
+            <rect x="2" y="6" width="20" height="12" rx="3"/><path d="M6 12h4M8 10v4M15 11h.01M18 13h.01"/>
+          </svg>
+          ${dev.isNas ? `HTTPS ${nasPorts.https}` : '游戏串流'}
         </button>
       </div>
     </div>
+
+    ${dev.online && !dev.isNas ? `
+    <div class="metrics-strip" id="metricsStrip">
+      <div class="metric-chip"><span class="metric-label">CPU 占用</span><span class="metric-val" id="mCpu">检测中...</span><div class="metric-bar"><span id="mCpuBar" style="width:0%"></span></div></div>
+      <div class="metric-chip"><span class="metric-label">内存使用</span><span class="metric-val" id="mMem">-</span><div class="metric-bar"><span id="mMemBar" style="width:0%"></span></div></div>
+      <div class="metric-chip"><span class="metric-label">系统盘 (C:) 可用</span><span class="metric-val" id="mDisk">-</span></div>
+      <div class="metric-chip"><span class="metric-label">已运行时长</span><span class="metric-val" id="mUp">-</span></div>
+    </div>` : ''}
 
     <div class="section-title">
       <span>快速启动</span>
@@ -402,6 +416,8 @@ function renderDeviceDetail() {
       <div class="power-grid">
         ${dev.online ? `
           <button class="power-btn" data-pact="lock">🔒 锁定屏幕</button>
+          <button class="power-btn" data-pact="screen_off">🖤 隐私息屏</button>
+          <button class="power-btn" data-pact="mute">🔇 静音 / 取消静音</button>
           <button class="power-btn" data-pact="sleep">🌙 远程睡眠</button>
           <button class="power-btn" data-pact="reboot">🔄 远程重启 (5秒)</button>
           <button class="power-btn danger" data-pact="shutdown">⏻ 远程关机 (5秒)</button>
@@ -493,8 +509,245 @@ function renderDeviceDetail() {
     openFileTransferModal(dev);
   });
 
+  function formatUptime(sec) {
+    const d = Math.floor(sec / 86400);
+    const h = Math.floor((sec % 86400) / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    if (d > 0) return `${d}天 ${h}小时`;
+    if (h > 0) return `${h}小时 ${m}分`;
+    return `${m}分钟`;
+  }
+
+  if (dev.online && !dev.isNas && window.eriiApi.getPeerMetrics) {
+    window.eriiApi.getPeerMetrics(dev.ipv4).then((m) => {
+      const cpuEl = document.getElementById('mCpu');
+      if (!cpuEl) return;
+      if (!m || !m.ok) {
+        cpuEl.textContent = '需对方 v2.0+';
+        return;
+      }
+      cpuEl.textContent = `${m.cpuPercent}% (${m.cpuCores}核)`;
+      document.getElementById('mCpuBar').style.width = `${m.cpuPercent}%`;
+      document.getElementById('mMem').textContent = `${m.memUsedGb}/${m.memTotalGb} GB (${m.memPercent}%)`;
+      document.getElementById('mMemBar').style.width = `${m.memPercent}%`;
+      document.getElementById('mDisk').textContent = m.diskC || '-';
+      document.getElementById('mUp').textContent = formatUptime(m.uptimeSec || 0);
+    });
+  }
+
+  function openRemoteTerminalModal(targetDev) {
+    document.getElementById('modalCard').classList.add('wide');
+    let cwd = '';
+    const history = [];
+    let histIdx = -1;
+    showModal(`
+      <div style="display:flex;align-items:center;justify-content:space-between;margin-bottom:10px;">
+        <h3 class="modal-title" style="margin:0;">免配置远程终端 · ${escapeHtml(targetDev.displayName)}</h3>
+        <div style="display:flex;gap:6px;">
+          <button class="subtle-btn" id="termPingBtn" style="height:26px;font-size:11px;">本机 Ping 测速</button>
+          <button class="subtle-btn" id="termClearBtn" style="height:26px;font-size:11px;">清屏</button>
+        </div>
+      </div>
+      <div class="term-out" id="termOut">已连接 ${escapeHtml(targetDev.displayName)} (${escapeHtml(targetDev.ipv4)}) PowerShell 远程执行通道。\n输入任意命令回车执行（支持 cd 切换目录、上下键翻历史命令）。\n</div>
+      <div class="term-input-row">
+        <input class="input" id="termInput" placeholder="输入 PowerShell 命令，例如: ipconfig / dir / tasklist / systeminfo" />
+        <button class="btn-primary" id="termSendBtn" style="white-space:nowrap;">执行</button>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-sec" onclick="closeModal()">关闭</button>
+      </div>
+    `);
+    const outEl = document.getElementById('termOut');
+    const inEl = document.getElementById('termInput');
+    setTimeout(() => inEl.focus(), 50);
+
+    async function runCmd() {
+      const cmd = inEl.value.trim();
+      if (!cmd) return;
+      history.unshift(cmd);
+      histIdx = -1;
+      inEl.value = '';
+      outEl.innerHTML += `\n<span class="term-cmd-line">PS ${escapeHtml(cwd || '~')}> ${escapeHtml(cmd)}</span>\n`;
+      outEl.scrollTop = outEl.scrollHeight;
+      inEl.disabled = true;
+      const res = await window.eriiApi.peerExec(targetDev.ipv4, cmd, cwd);
+      inEl.disabled = false;
+      inEl.focus();
+      if (!res || !res.ok) {
+        outEl.innerHTML += `<span class="term-err">${escapeHtml((res && res.error) || '执行失败')}</span>\n`;
+      } else {
+        if (res.cwd) cwd = res.cwd;
+        if (res.stdout) outEl.innerHTML += `${escapeHtml(res.stdout)}`;
+        if (res.stderr) outEl.innerHTML += `<span class="term-err">${escapeHtml(res.stderr)}</span>`;
+      }
+      outEl.scrollTop = outEl.scrollHeight;
+    }
+
+    document.getElementById('termSendBtn').addEventListener('click', runCmd);
+    document.getElementById('termClearBtn').addEventListener('click', () => { outEl.innerHTML = ''; });
+    document.getElementById('termPingBtn').addEventListener('click', () => window.eriiApi.openTerminal(targetDev.ipv4));
+    inEl.addEventListener('keydown', (e) => {
+      if (e.key === 'Enter') runCmd();
+      else if (e.key === 'ArrowUp' && history.length) {
+        e.preventDefault();
+        histIdx = Math.min(histIdx + 1, history.length - 1);
+        inEl.value = history[histIdx];
+      } else if (e.key === 'ArrowDown') {
+        e.preventDefault();
+        histIdx = Math.max(histIdx - 1, -1);
+        inEl.value = histIdx >= 0 ? history[histIdx] : '';
+      }
+    });
+  }
+
+  async function openPortMapModal(targetDev) {
+    document.getElementById('modalCard').classList.add('wide');
+    showModal(`
+      <h3 class="modal-title">TCP 端口映射（经由 ${escapeHtml(targetDev.displayName)} 访问其内网服务）</h3>
+      <div class="pm-form">
+        <div>
+          <label style="font-size:11px;color:var(--text-sub);display:block;margin-bottom:3px;">规则名称</label>
+          <input class="input" id="pmName" placeholder="例如：公司内网OA / 数据库" />
+        </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-sub);display:block;margin-bottom:3px;">本机监听端口</label>
+          <input class="input" type="number" id="pmLocalPort" value="18080" />
+        </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-sub);display:block;margin-bottom:3px;">目标内网 IP 或域名（对方能访问的）</label>
+          <input class="input" id="pmTargetHost" value="127.0.0.1" placeholder="如 192.168.10.50" />
+        </div>
+        <div>
+          <label style="font-size:11px;color:var(--text-sub);display:block;margin-bottom:3px;">目标端口</label>
+          <input class="input" type="number" id="pmTargetPort" value="8080" />
+        </div>
+        <div style="grid-column:1/-1;display:flex;justify-content:flex-end;">
+          <button class="btn-primary" id="pmAddStartBtn">+ 创建并启动映射</button>
+        </div>
+      </div>
+      <div class="ft-list" id="pmList"><div style="padding:18px;text-align:center;font-size:12px;color:var(--text-muted);">加载中...</div></div>
+      <div class="modal-actions">
+        <button class="btn-sec" onclick="closeModal()">关闭</button>
+      </div>
+    `);
+
+    async function loadList() {
+      const res = await window.eriiApi.portMapList();
+      const listEl = document.getElementById('pmList');
+      if (!listEl) return;
+      const items = (res && res.mappings) || [];
+      if (!items.length) {
+        listEl.innerHTML = `<div style="padding:20px;text-align:center;font-size:12px;color:var(--text-muted);">暂无端口映射规则。创建后直接访问 http://127.0.0.1:本地端口 即可透传访问对方内网网页或服务。</div>`;
+        return;
+      }
+      listEl.innerHTML = items.map((r) => `
+        <div class="ft-item">
+          <div>
+            <div class="ft-name">${escapeHtml(r.name)} <span class="pm-badge ${r.running ? 'on' : 'off'}">${r.running ? '运行中' : '已停止'}</span></div>
+            <div class="ft-meta">127.0.0.1:${r.localPort} → [${escapeHtml(r.peerName || r.peerIp)}] → ${escapeHtml(r.targetHost)}:${r.targetPort}</div>
+          </div>
+          <div style="display:flex;gap:6px;flex-shrink:0;">
+            ${r.running ? `<button class="subtle-btn" style="height:26px;font-size:11px;" data-pmopen="${r.localPort}">浏览器打开</button>` : ''}
+            <button class="btn-sec" style="padding:4px 9px;font-size:12px;" data-pmtoggle="${escapeHtml(r.id)}">${r.running ? '停止' : '启动'}</button>
+            <button class="btn-sec" style="padding:4px 9px;font-size:12px;color:var(--danger);" data-pmdel="${escapeHtml(r.id)}">删除</button>
+          </div>
+        </div>
+      `).join('');
+
+      listEl.querySelectorAll('[data-pmopen]').forEach((b) => {
+        b.addEventListener('click', () => window.eriiApi.openUrl(`http://127.0.0.1:${b.dataset.pmopen}`));
+      });
+      listEl.querySelectorAll('[data-pmtoggle]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          const rule = items.find((x) => x.id === b.dataset.pmtoggle);
+          if (!rule) return;
+          if (rule.running) {
+            await window.eriiApi.portMapStop(rule.id);
+            toast('映射已停止');
+          } else {
+            const sr = await window.eriiApi.portMapStart(rule);
+            if (sr.ok) toast(`映射已启动：127.0.0.1:${rule.localPort}`);
+            else toast(sr.error || '启动失败');
+          }
+          loadList();
+        });
+      });
+      listEl.querySelectorAll('[data-pmdel]').forEach((b) => {
+        b.addEventListener('click', async () => {
+          await window.eriiApi.portMapDelete(b.dataset.pmdel);
+          toast('已删除规则');
+          loadList();
+        });
+      });
+    }
+
+    document.getElementById('pmAddStartBtn').addEventListener('click', async () => {
+      const rule = {
+        name: document.getElementById('pmName').value.trim(),
+        localPort: Number(document.getElementById('pmLocalPort').value),
+        peerIp: targetDev.ipv4,
+        peerName: targetDev.displayName,
+        targetHost: document.getElementById('pmTargetHost').value.trim(),
+        targetPort: Number(document.getElementById('pmTargetPort').value)
+      };
+      const sr = await window.eriiApi.portMapStart(rule);
+      if (sr.ok) {
+        toast(`端口映射已启动：127.0.0.1:${rule.localPort}`);
+        loadList();
+      } else {
+        toast(sr.error || '创建失败');
+      }
+    });
+
+    loadList();
+  }
+
+  function openClipboardModal(targetDev) {
+    showModal(`
+      <h3 class="modal-title">跨设备剪贴板同步 · ${escapeHtml(targetDev.displayName)}</h3>
+      <div class="form-row">
+        <textarea class="textarea" id="clipText" style="min-height:130px;" placeholder="点下方按钮读取对方剪贴板，或在这里输入文本推送到对方剪贴板..."></textarea>
+      </div>
+      <div style="display:flex;gap:8px;flex-wrap:wrap;">
+        <button class="btn-primary" id="clipPushLocal">⚡ 秒推本机剪贴板给对方</button>
+        <button class="btn-sec" id="clipPull">📥 读取对方剪贴板</button>
+        <button class="btn-sec" id="clipPushBox">📤 推送上方文本</button>
+      </div>
+      <div class="modal-actions">
+        <button class="btn-sec" onclick="closeModal()">关闭</button>
+      </div>
+    `);
+    document.getElementById('clipPushLocal').addEventListener('click', async () => {
+      const r = await window.eriiApi.peerClipboardSet(targetDev.ipv4, '__LOCAL__');
+      if (r.ok) {
+        document.getElementById('clipText').value = r.text || '';
+        toast('已将本机剪贴板推送给对方');
+      } else toast(r.error || '推送失败');
+    });
+    document.getElementById('clipPull').addEventListener('click', async () => {
+      const r = await window.eriiApi.peerClipboardGet(targetDev.ipv4);
+      if (r.ok) {
+        document.getElementById('clipText').value = r.text || '';
+        navigator.clipboard.writeText(r.text || '').catch(() => {});
+        toast('已读取对方剪贴板并复制到本机');
+      } else toast(r.error || '读取失败');
+    });
+    document.getElementById('clipPushBox').addEventListener('click', async () => {
+      const txt = document.getElementById('clipText').value;
+      const r = await window.eriiApi.peerClipboardSet(targetDev.ipv4, txt);
+      if (r.ok) toast('已写入对方剪贴板');
+      else toast(r.error || '写入失败');
+    });
+  }
+
   document.getElementById('toolMoonlight').addEventListener('click', async () => {
     if (!dev.online) return toast('设备离线');
+    if (dev.isNas) {
+      const url = `https://${dev.ipv4}:${nasPorts.https}`;
+      window.eriiApi.openUrl(url);
+      toast(`正在打开 ${url}`);
+      return;
+    }
     const res = await window.eriiApi.connectMoonlight(dev.ipv4);
     if (!res.ok && res.notFound) {
       showModal(`
@@ -519,14 +772,19 @@ function renderDeviceDetail() {
 
   document.getElementById('toolTerminal').addEventListener('click', () => {
     if (!dev.online) return toast('设备离线');
-    window.eriiApi.openTerminal(dev.ipv4);
+    if (dev.isNas) return window.eriiApi.openTerminal(dev.ipv4);
+    openRemoteTerminalModal(dev);
   });
 
-  document.getElementById('toolCompanion').addEventListener('click', () => {
+  document.getElementById('toolPortMap').addEventListener('click', () => {
     if (!dev.online) return toast('设备离线');
-    const url = dev.isNas ? `https://${dev.ipv4}:${nasPorts.https}` : `http://${dev.ipv4}:8088`;
-    window.eriiApi.openUrl(url);
-    toast(`正在打开 ${url}`);
+    openPortMapModal(dev);
+  });
+
+  document.getElementById('toolClipboard').addEventListener('click', () => {
+    if (!dev.online) return toast('设备离线');
+    if (dev.isNas) return toast('NAS 设备不支持剪贴板同步');
+    openClipboardModal(dev);
   });
 
   document.getElementById('btnFav').addEventListener('click', async () => {
@@ -770,6 +1028,23 @@ function renderSettings() {
       </div>
       <div class="form-row switch-row">
         <div>
+          <label style="margin:0;">多屏扩展模式（本地双显示器同时显示远端双屏桌面）</label>
+          <div class="hint">开启后 RDP 全屏铺满你的所有显示器；关闭时为单屏窗口化（支持动态分辨率）</div>
+        </div>
+        <input type="checkbox" id="cfgMultiMon" ${cfg.rdp_multimon === true ? 'checked' : ''} style="width:18px;height:18px;cursor:pointer;" />
+      </div>
+      <div class="form-row switch-row">
+        <div>
+          <label style="margin:0;">老板键（全局热键一键隐藏/恢复本程序与所有远程桌面窗口）</label>
+          <div class="hint" style="display:flex;align-items:center;gap:8px;margin-top:5px;">
+            <span>快捷键：</span>
+            <input class="input" id="cfgBossKey" value="${escapeHtml(cfg.boss_key || 'Alt+Q')}" style="width:120px;padding:4px 8px;font-size:12px;" placeholder="如 Alt+Q" />
+          </div>
+        </div>
+        <input type="checkbox" id="cfgBossKeyEnabled" ${cfg.boss_key_enabled !== false ? 'checked' : ''} style="width:18px;height:18px;cursor:pointer;" />
+      </div>
+      <div class="form-row switch-row">
+        <div>
           <label style="margin:0;">关闭 RDP UDP 传输（仅走 TCP，缓解抖动与 Win11 卡死）</label>
           <div class="hint">仅关闭远程桌面内层 UDP，不影响 EasyTier P2P 直连；办公更稳，重新连接 RDP 后生效</div>
         </div>
@@ -830,6 +1105,9 @@ function renderSettings() {
       public_peers: document.getElementById('cfgPeers').value.split(/\r?\n/).map((s) => s.trim()).filter(Boolean),
       allow_remote_power: document.getElementById('cfgAllowPower').checked,
       rdp_disable_udp: document.getElementById('cfgDisableRdpUdp').checked,
+      rdp_multimon: document.getElementById('cfgMultiMon').checked,
+      boss_key_enabled: document.getElementById('cfgBossKeyEnabled').checked,
+      boss_key: document.getElementById('cfgBossKey').value.trim() || 'Alt+Q',
       auto_update: document.getElementById('cfgAutoUpdate').checked,
       autoStart: document.getElementById('cfgAutoStart').checked
     };

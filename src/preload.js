@@ -26,5 +26,13 @@ contextBridge.exposeInMainWorld('eriiApi', {
   uploadFilesToPeer: (ip, filePaths) => ipcRenderer.invoke('upload-files-to-peer', { ip, filePaths }),
   downloadFileFromPeer: (ip, name) => ipcRenderer.invoke('download-file-from-peer', { ip, name }),
   deleteRemoteFile: (ip, name) => ipcRenderer.invoke('delete-remote-file', { ip, name }),
-  onFileTransferProgress: (cb) => ipcRenderer.on('file-transfer-progress', (_e, s) => cb(s))
+  onFileTransferProgress: (cb) => ipcRenderer.on('file-transfer-progress', (_e, s) => cb(s)),
+  getPeerMetrics: (ip) => ipcRenderer.invoke('get-peer-metrics', ip),
+  peerClipboardGet: (ip) => ipcRenderer.invoke('peer-clipboard-get', ip),
+  peerClipboardSet: (ip, text) => ipcRenderer.invoke('peer-clipboard-set', { ip, text }),
+  peerExec: (ip, command, cwd) => ipcRenderer.invoke('peer-exec', { ip, command, cwd }),
+  portMapList: () => ipcRenderer.invoke('port-map-list'),
+  portMapStart: (rule) => ipcRenderer.invoke('port-map-start', rule),
+  portMapStop: (id) => ipcRenderer.invoke('port-map-stop', id),
+  portMapDelete: (id) => ipcRenderer.invoke('port-map-delete', id)
 });

@@ -1,7 +1,8 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
+const net = require('net');
 const http = require('http');
 const https = require('https');
 const dgram = require('dgram');
@@ -15,6 +16,10 @@ let tray = null;
 let easytierProc = null;
 let controlServer = null;
 let isQuitting = false;
+let bossHidden = false;
+const activePortTunnels = new Map(); // id -> { server, rule }
+let lastCpuSample = null;
+let cachedDiskInfo = { ts: 0, text: '' };
 let engineMode = 'stopped'; // 'builtin' | 'external' | 'unconfigured' | 'stopped' | 'error'
 let engineLastError = '';
 
@@ -93,7 +98,8 @@ function loadAppData() {
     aliases: {},
     favorites: [],
     knownDevices: {},
-    quickLaunches: {}
+    quickLaunches: {},
+    portMappings: []
   };
   if (!fs.existsSync(filePath)) {
     saveAppData(fallback);
@@ -257,6 +263,87 @@ function httpJsonRequest(ip, method, reqPath, bodyObj, token, timeoutMs = 3000) 
   });
 }
 
+function sampleCpuPercent() {
+  const cpus = os.cpus();
+  let idle = 0;
+  let total = 0;
+  for (const c of cpus) {
+    for (const k of Object.keys(c.times)) total += c.times[k];
+    idle += c.times.idle;
+  }
+  if (!lastCpuSample) {
+    lastCpuSample = { idle, total };
+    return 0;
+  }
+  const diffIdle = idle - lastCpuSample.idle;
+  const diffTotal = total - lastCpuSample.total;
+  lastCpuSample = { idle, total };
+  if (diffTotal <= 0) return 0;
+  return Math.max(0, Math.min(100, Math.round((1 - diffIdle / diffTotal) * 100)));
+}
+
+function getSystemDiskFree() {
+  return new Promise((resolve) => {
+    if (Date.now() - cachedDiskInfo.ts < 30000 && cachedDiskInfo.text) {
+      return resolve(cachedDiskInfo.text);
+    }
+    const ps = "$d=Get-PSDrive -Name C -ErrorAction SilentlyContinue; if($d){ [math]::Round($d.Free/1GB,1).ToString() + '/' + [math]::Round(($d.Used+$d.Free)/1GB,0).ToString() + ' GB' }";
+    execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 3000 }, (_err, stdout) => {
+      const txt = String(stdout || '').trim() || '-';
+      cachedDiskInfo = { ts: Date.now(), text: txt };
+      resolve(txt);
+    });
+  });
+}
+
+async function collectLocalMetrics() {
+  const totalMem = os.totalmem();
+  const freeMem = os.freemem();
+  const usedMem = totalMem - freeMem;
+  const cpuPct = sampleCpuPercent();
+  const diskC = await getSystemDiskFree();
+  return {
+    ok: true,
+    cpuPercent: cpuPct,
+    cpuCores: os.cpus().length,
+    memUsedGb: Number((usedMem / (1024 ** 3)).toFixed(1)),
+    memTotalGb: Number((totalMem / (1024 ** 3)).toFixed(1)),
+    memPercent: Math.round((usedMem / totalMem) * 100),
+    uptimeSec: Math.floor(os.uptime()),
+    diskC
+  };
+}
+
+function toggleBossKey() {
+  bossHidden = !bossHidden;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    if (bossHidden) mainWindow.hide();
+    else { mainWindow.show(); mainWindow.focus(); }
+  }
+  // Hide or restore all msrdc.exe / mstsc.exe remote desktop windows cleanly via Win32 ShowWindow
+  const swFlag = bossHidden ? 0 : 9; // 0 = SW_HIDE, 9 = SW_RESTORE
+  const ps = [
+    'Add-Type -Name Win32Hide -Namespace Erii -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern bool ShowWindow(IntPtr hWnd, int nCmdShow);" -ErrorAction SilentlyContinue;',
+    `$procs = Get-Process -Name msrdc,mstsc -ErrorAction SilentlyContinue;`,
+    `foreach($p in $procs){ if($p.MainWindowHandle -ne 0){ [Erii.Win32Hide]::ShowWindow($p.MainWindowHandle, ${swFlag}) | Out-Null } }`
+  ].join(' ');
+  execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true }, () => {});
+}
+
+function registerBossKeyShortcut(cfg) {
+  try { globalShortcut.unregisterAll(); } catch {}
+  if (!cfg || cfg.boss_key_enabled === false) return { ok: true, disabled: true };
+  const accel = (cfg.boss_key && cfg.boss_key.trim()) ? cfg.boss_key.trim() : 'Alt+Q';
+  try {
+    const ok = globalShortcut.register(accel, toggleBossKey);
+    writeLog('INFO', `Boss key shortcut (${accel}) registered: ${ok}`);
+    return { ok, accel };
+  } catch (e) {
+    writeLog('WARN', `Boss key register failed (${accel}): ${e.message || e}`);
+    return { ok: false, error: String(e.message || e) };
+  }
+}
+
 function startControlServer() {
   if (controlServer) return;
   controlServer = http.createServer((req, res) => {
@@ -314,6 +401,65 @@ function startControlServer() {
       const st = fs.statSync(p);
       res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size });
       fs.createReadStream(p).pipe(res);
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/metrics') {
+      collectLocalMetrics().then((m) => sendJson(200, m));
+      return;
+    }
+
+    if (req.method === 'GET' && pathname === '/api/clipboard') {
+      return sendJson(200, { ok: true, text: clipboard.readText() || '' });
+    }
+
+    if (req.method === 'POST' && pathname === '/api/clipboard') {
+      let raw = '';
+      req.on('data', (c) => { if (raw.length < 2 * 1024 * 1024) raw += c; });
+      req.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(raw || '{}'); } catch {}
+        clipboard.writeText(String(body.text || ''));
+        return sendJson(200, { ok: true });
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/exec') {
+      if (data.config.allow_remote_power === false) {
+        return sendJson(403, { ok: false, error: '目标设备已关闭远程控制权限' });
+      }
+      let raw = '';
+      req.on('data', (c) => { if (raw.length < 65536) raw += c; });
+      req.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(raw || '{}'); } catch {}
+        const command = String(body.command || '').trim();
+        if (!command) return sendJson(400, { ok: false, error: '命令不能为空' });
+        const cwd = (body.cwd && fs.existsSync(body.cwd)) ? body.cwd : os.homedir();
+        const psCmd = `[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $OutputEncoding = [System.Text.Encoding]::UTF8; ${command}; Write-Output "__ERII_CWD__$((Get-Location).Path)"`;
+        execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', psCmd], {
+          cwd,
+          windowsHide: true,
+          timeout: 30000,
+          maxBuffer: 2 * 1024 * 1024
+        }, (err, stdout, stderr) => {
+          let out = String(stdout || '');
+          let nextCwd = cwd;
+          const m = out.match(/__ERII_CWD__([^\r\n]+)/);
+          if (m) {
+            nextCwd = m[1].trim();
+            out = out.replace(/(\r?\n)?__ERII_CWD__[^\r\n]+(\r?\n)?/g, '');
+          }
+          return sendJson(200, {
+            ok: true,
+            stdout: out,
+            stderr: String(stderr || ''),
+            exitCode: err ? (err.code || 1) : 0,
+            cwd: nextCwd
+          });
+        });
+      });
       return;
     }
 
@@ -438,12 +584,53 @@ function startControlServer() {
           spawn('rundll32.exe', ['powrprof.dll,SetSuspendState', '0,1,0'], { windowsHide: true }).unref();
           return sendJson(200, { ok: true, message: '已下发睡眠指令' });
         }
+        if (action === 'screen_off') {
+          const ps = 'Add-Type -Name Mon -Namespace Erii -MemberDefinition "[DllImport(\\"user32.dll\\")] public static extern int SendMessage(int hWnd, int hMsg, int wParam, int lParam);"; [Erii.Mon]::SendMessage(0xffff, 0x0112, 0xf170, 2) | Out-Null';
+          execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true }, () => {});
+          return sendJson(200, { ok: true, message: '已关闭目标电脑显示器（隐私息屏）' });
+        }
+        if (action === 'mute') {
+          const ps = '(New-Object -ComObject WScript.Shell).SendKeys([char]173)';
+          execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true }, () => {});
+          return sendJson(200, { ok: true, message: '已切换目标电脑静音状态' });
+        }
         return sendJson(400, { ok: false, error: '未知的电源指令' });
       });
       return;
     }
 
     sendJson(404, { ok: false, error: 'not found' });
+  });
+
+  // HTTP CONNECT tunnel for zero-dependency TCP port mapping via peer
+  controlServer.on('connect', (req, clientSocket, head) => {
+    const data = loadAppData();
+    const expectedToken = getAuthToken(data.config);
+    const gotToken = String(req.headers['x-erii-token'] || '');
+    if (!expectedToken || gotToken !== expectedToken) {
+      clientSocket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+      return clientSocket.destroy();
+    }
+    const parts = String(req.url || '').split(':');
+    const targetPort = parseInt(parts.pop(), 10);
+    const targetHost = parts.join(':').replace(/^\[|\]$/g, '');
+    if (!targetHost || !targetPort || targetPort < 1 || targetPort > 65535) {
+      clientSocket.write('HTTP/1.1 400 Bad Request\r\n\r\n');
+      return clientSocket.destroy();
+    }
+    const remoteSocket = net.connect(targetPort, targetHost, () => {
+      clientSocket.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+      if (head && head.length) remoteSocket.write(head);
+      remoteSocket.pipe(clientSocket);
+      clientSocket.pipe(remoteSocket);
+    });
+    remoteSocket.on('error', () => {
+      try { clientSocket.write('HTTP/1.1 502 Bad Gateway\r\n\r\n'); } catch {}
+      clientSocket.destroy();
+    });
+    clientSocket.on('error', () => remoteSocket.destroy());
+    clientSocket.on('close', () => remoteSocket.destroy());
+    remoteSocket.on('close', () => clientSocket.destroy());
   });
 
   controlServer.on('error', () => {
@@ -1229,6 +1416,7 @@ app.whenReady().then(async () => {
   ensureFirewallRule();
   ensureRdpWddmPolicy();
   applyRdpUdpPolicy(Boolean(loadAppData().config.rdp_disable_udp));
+  registerBossKeyShortcut(loadAppData().config);
   ensureRdpSigningCert().catch(() => {});
   ensureMsrdcInstalled().catch(() => {});
   await startEasyTierEngine(false);
@@ -1275,6 +1463,7 @@ ipcMain.handle('save-config', async (_e, newCfg) => {
   data.config = { ...data.config, ...newCfg };
   saveAppData(data);
   applyRdpUdpPolicy(Boolean(data.config.rdp_disable_udp));
+  registerBossKeyShortcut(data.config);
   const autoRes = await setWindowsAutoStart(Boolean(data.config.autoStart));
   const res = await startEasyTierEngine(true);
   return { ok: true, engine: res, autoStart: autoRes };
@@ -1462,9 +1651,10 @@ function writeMsrdcRdpFile(target) {
   fs.mkdirSync(rdpDir, { recursive: true });
   const safeName = String(target || 'default').replace(/[^a-zA-Z0-9._-]/g, '_');
   const filePath = path.join(rdpDir, `${safeName}.rdp`);
+  const multimon = Boolean(loadAppData().config.rdp_multimon);
   const content = [
     `full address:s:${target}`,
-    'screen mode id:i:1',
+    `screen mode id:i:${multimon ? 2 : 1}`,
     'keyboardhook:i:1',
     'dynamic resolution:i:1',
     'smart sizing:i:0',
@@ -1477,7 +1667,7 @@ function writeMsrdcRdpFile(target) {
     'redirectcomports:i:0',
     'redirectposdevices:i:0',
     'drivestoredirect:s:',
-    'use multimon:i:0',
+    `use multimon:i:${multimon ? 1 : 0}`,
     'authentication level:i:2',
     'prompt for credentials on client:i:1'
   ].join('\r\n') + '\r\n';
@@ -1855,6 +2045,126 @@ ipcMain.handle('open-log-file', () => {
   if (fs.existsSync(p)) shell.showItemInFolder(p);
   else shell.openPath(path.dirname(p));
   return { ok: true, path: p };
+});
+
+// ===================== v2.0 IPC: Metrics, Clipboard, Remote Terminal, Port Mapping =====================
+ipcMain.handle('get-peer-metrics', async (_e, ip) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false };
+  const res = await httpJsonRequest(ip, 'GET', '/api/metrics', null, token, 3000);
+  return (res.status === 200 && res.data && res.data.ok) ? res.data : { ok: false };
+});
+
+ipcMain.handle('peer-clipboard-get', async (_e, ip) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false, error: '未配置密钥' };
+  const res = await httpJsonRequest(ip, 'GET', '/api/clipboard', null, token, 3500);
+  if (res.status === 200 && res.data && res.data.ok) return { ok: true, text: res.data.text || '' };
+  return { ok: false, error: '无法读取对方剪贴板（请确认对方已升级至 v2.0+）' };
+});
+
+ipcMain.handle('peer-clipboard-set', async (_e, { ip, text }) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false, error: '未配置密钥' };
+  const payloadText = text === '__LOCAL__' ? (clipboard.readText() || '') : String(text || '');
+  const res = await httpJsonRequest(ip, 'POST', '/api/clipboard', { text: payloadText }, token, 3500);
+  if (res.status === 200 && res.data && res.data.ok) return { ok: true, text: payloadText };
+  return { ok: false, error: '无法写入对方剪贴板（请确认对方已升级至 v2.0+）' };
+});
+
+ipcMain.handle('peer-exec', async (_e, { ip, command, cwd }) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false, error: '未配置密钥' };
+  const res = await httpJsonRequest(ip, 'POST', '/api/exec', { command, cwd }, token, 32000);
+  if (res.status === 200 && res.data && res.data.ok) return res.data;
+  if (res.status === 403) return { ok: false, error: res.data.error || '目标设备未开启远程控制权限' };
+  return { ok: false, error: '无法连接目标终端服务（请确认对方已升级至 v2.0+）' };
+});
+
+function stopPortTunnel(id) {
+  const entry = activePortTunnels.get(id);
+  if (entry) {
+    try { entry.server.close(); } catch {}
+    activePortTunnels.delete(id);
+  }
+}
+
+ipcMain.handle('port-map-list', () => {
+  const data = loadAppData();
+  const list = (data.portMappings || []).map((r) => ({
+    ...r,
+    running: activePortTunnels.has(r.id)
+  }));
+  return { ok: true, mappings: list };
+});
+
+ipcMain.handle('port-map-start', (_e, rule) => {
+  return new Promise((resolve) => {
+    const data = loadAppData();
+    const token = getAuthToken(data.config);
+    if (!token) return resolve({ ok: false, error: '请先配置局域网密钥' });
+    const id = rule.id || `pm_${Date.now()}`;
+    const localPort = Number(rule.localPort);
+    const peerIp = String(rule.peerIp || '').trim();
+    const targetHost = String(rule.targetHost || '').trim();
+    const targetPort = Number(rule.targetPort);
+    if (!localPort || !peerIp || !targetHost || !targetPort) {
+      return resolve({ ok: false, error: '请填写完整的端口映射参数' });
+    }
+    stopPortTunnel(id);
+
+    const server = net.createServer((localSock) => {
+      const proxyReq = http.request({
+        hostname: peerIp,
+        port: CONTROL_PORT,
+        method: 'CONNECT',
+        path: `${targetHost}:${targetPort}`,
+        headers: { 'X-Erii-Token': token }
+      });
+      proxyReq.on('connect', (res, remoteSock, head) => {
+        if (res.statusCode !== 200) {
+          localSock.destroy();
+          remoteSock.destroy();
+          return;
+        }
+        if (head && head.length) localSock.write(head);
+        localSock.pipe(remoteSock);
+        remoteSock.pipe(localSock);
+        localSock.on('error', () => remoteSock.destroy());
+        remoteSock.on('error', () => localSock.destroy());
+      });
+      proxyReq.on('error', () => localSock.destroy());
+      proxyReq.end();
+    });
+
+    server.on('error', (err) => {
+      resolve({ ok: false, error: `本地端口 ${localPort} 启动失败：${err.message}` });
+    });
+    server.listen(localPort, '127.0.0.1', () => {
+      const savedRule = { id, name: rule.name || `${targetHost}:${targetPort}`, localPort, peerIp, peerName: rule.peerName || peerIp, targetHost, targetPort };
+      activePortTunnels.set(id, { server, rule: savedRule });
+      const idx = (data.portMappings || []).findIndex((x) => x.id === id);
+      if (!data.portMappings) data.portMappings = [];
+      if (idx >= 0) data.portMappings[idx] = savedRule;
+      else data.portMappings.push(savedRule);
+      saveAppData(data);
+      writeLog('INFO', `Port map started: 127.0.0.1:${localPort} -> [${peerIp}] -> ${targetHost}:${targetPort}`);
+      resolve({ ok: true, rule: { ...savedRule, running: true } });
+    });
+  });
+});
+
+ipcMain.handle('port-map-stop', (_e, id) => {
+  stopPortTunnel(id);
+  return { ok: true };
+});
+
+ipcMain.handle('port-map-delete', (_e, id) => {
+  stopPortTunnel(id);
+  const data = loadAppData();
+  data.portMappings = (data.portMappings || []).filter((x) => x.id !== id);
+  saveAppData(data);
+  return { ok: true };
 });
 
 ipcMain.handle('restart-engine', () => startEasyTierEngine(true));
