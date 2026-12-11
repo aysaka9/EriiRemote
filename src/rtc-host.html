@@ -47,6 +47,10 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
       });
     }
 
+    const vTrack = localStream.getVideoTracks()[0];
+    if (vTrack && 'contentHint' in vTrack) {
+      try { vTrack.contentHint = 'motion'; } catch {}
+    }
     pc = new RTCPeerConnection({ iceServers: [] });
     for (const track of localStream.getTracks()) {
       pc.addTrack(track, localStream);
@@ -71,10 +75,10 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
 
-    // Wait briefly for local ICE gathering to complete (LAN/EasyTier candidates arrive in <200ms)
+    // Wait for local ICE gathering to complete (LAN/EasyTier host candidates)
     await new Promise((resolve) => {
       if (pc.iceGatheringState === 'complete') return resolve();
-      const timer = setTimeout(resolve, 1200);
+      const timer = setTimeout(resolve, 2500);
       pc.onicegatheringstatechange = () => {
         if (pc && pc.iceGatheringState === 'complete') {
           clearTimeout(timer);
@@ -83,7 +87,6 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
       };
     });
 
-    const vTrack = localStream.getVideoTracks()[0];
     const settings = vTrack && vTrack.getSettings ? vTrack.getSettings() : {};
     window.rtcBridge.sendAnswer(reqId, {
       ok: true,

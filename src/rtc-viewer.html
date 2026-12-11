@@ -46,7 +46,7 @@
     <option value="1280x30">720P · 30fps</option>
     <option value="2560x60">2K · 60fps</option>
   </select>
-  <button class="tbtn" id="btnAudio">🔊 声音开</button>
+  <button class="tbtn" id="btnAudio">🔇 点开声音</button>
   <button class="tbtn" id="btnTypeText">⌨️ 中文输入</button>
   <button class="tbtn" id="btnScreenOff">🖤 隐私息屏</button>
   <button class="tbtn" id="btnFull">⛶ 全屏</button>
@@ -59,7 +59,7 @@
 </div>
 <div id="statusMask"><div id="statusMsg">正在建立 WebRTC 硬件加密直连...</div></div>
 <div id="stage">
-  <video id="remoteVideo" autoplay playsinline></video>
+  <video id="remoteVideo" autoplay playsinline muted></video>
 </div>
 
 <script>
@@ -106,9 +106,29 @@ async function connect() {
 
   pc.ontrack = (ev) => {
     const v = document.getElementById('remoteVideo');
-    v.srcObject = ev.streams[0];
+    const stream = ev.streams && ev.streams[0];
+    if (stream && v.srcObject !== stream) {
+      v.srcObject = stream;
+    }
+    v.play().catch(() => {});
     document.getElementById('statusMask').style.display = 'none';
     document.getElementById('connDot').className = 'dot on';
+  };
+
+  pc.oniceconnectionstatechange = () => {
+    if (!pc) return;
+    const st = pc.iceConnectionState;
+    if (st === 'checking') {
+      document.getElementById('statusMsg').textContent = 'SDP 已交换，正在打通 EasyTier 媒体通道 (ICE checking)...';
+    } else if (st === 'connected' || st === 'completed') {
+      document.getElementById('connDot').className = 'dot on';
+      const v = document.getElementById('remoteVideo');
+      v.play().catch(() => {});
+    } else if (st === 'failed') {
+      document.getElementById('connDot').className = 'dot';
+      document.getElementById('statusMask').style.display = 'flex';
+      document.getElementById('statusMsg').textContent = 'ICE 媒体通道建立失败：请确认两端均已升级至 v3.0.1（自动放行 WebRTC 防火墙与关闭 mDNS）';
+    }
   };
 
   pc.onconnectionstatechange = () => {
@@ -124,7 +144,7 @@ async function connect() {
   await pc.setLocalDescription(offer);
   await new Promise((resolve) => {
     if (pc.iceGatheringState === 'complete') return resolve();
-    const t = setTimeout(resolve, 1000);
+    const t = setTimeout(resolve, 2500);
     pc.onicegatheringstatechange = () => {
       if (pc && pc.iceGatheringState === 'complete') { clearTimeout(t); resolve(); }
     };

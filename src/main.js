@@ -1,4 +1,8 @@
 const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut, powerMonitor, desktopCapturer } = require('electron');
+
+// CRITICAL for WebRTC over EasyTier virtual LAN: emit real IPv4 host candidates instead of mDNS *.local
+app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
+app.commandLine.appendSwitch('autoplay-policy', 'no-user-gesture-required');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -36,9 +40,17 @@ let moonlightInstallState = 'unknown';
 
 function ensureInputAgent() {
   if (inputAgentProc && !inputAgentProc.killed) return inputAgentProc;
-  const scriptPath = path.join(__dirname, 'input-agent.ps1');
-  if (!fs.existsSync(scriptPath)) return null;
-  inputAgentProc = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', scriptPath], {
+  const srcScript = path.join(__dirname, 'input-agent.ps1');
+  if (!fs.existsSync(srcScript)) return null;
+  // Extract out of app.asar to real filesystem so powershell.exe can execute it
+  const realScript = path.join(app.getPath('userData'), 'input-agent.ps1');
+  try {
+    fs.writeFileSync(realScript, '\uFEFF' + fs.readFileSync(srcScript, 'utf8'), 'utf8');
+  } catch (e) {
+    writeLog('ERROR', `Failed to extract input-agent.ps1: ${e.message || e}`);
+    return null;
+  }
+  inputAgentProc = spawn('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', realScript], {
     windowsHide: true,
     stdio: ['pipe', 'ignore', 'ignore']
   });
@@ -67,6 +79,7 @@ function ensureRtcHostWindow() {
         backgroundThrottling: false
       }
     });
+    rtcHostWin.webContents.setBackgroundThrottling(false);
     rtcHostWin.loadFile(path.join(__dirname, 'rtc-host.html'));
     rtcHostWin.webContents.once('did-finish-load', () => resolve(rtcHostWin));
     rtcHostWin.on('closed', () => { rtcHostWin = null; stopInputAgent(); });
@@ -1351,9 +1364,18 @@ function ensureFirewallRule() {
     if (!err && String(stdout).includes('EriiRemote-Control')) return;
     execFile('netsh', [
       'advfirewall', 'firewall', 'add', 'rule', 'name=EriiRemote-Control',
-      'dir=in', 'action=allow', 'protocol=TCP', `localport=${CONTROL_PORT}`
+      'dir=in', 'action=allow', 'protocol=TCP', `localport=${CONTROL_PORT}`, 'profile=any'
     ], { windowsHide: true }, () => {});
   });
+  // Allow EriiRemote.exe inbound UDP/TCP on all profiles so WebRTC media & DataChannel over EasyTier are never blocked by Windows Firewall
+  if (app.isPackaged) {
+    execFile('netsh', ['advfirewall', 'firewall', 'delete', 'rule', 'name=EriiRemote-WebRTC-App'], { windowsHide: true }, () => {
+      execFile('netsh', [
+        'advfirewall', 'firewall', 'add', 'rule', 'name=EriiRemote-WebRTC-App',
+        'dir=in', 'action=allow', `program=${process.execPath}`, 'enable=yes', 'profile=any'
+      ], { windowsHide: true }, () => {});
+    });
+  }
 }
 
 // Enable WDDM graphics display driver for RDP ("Use WDDM graphics display driver for Remote Desktop Connections")
@@ -2195,8 +2217,9 @@ ipcMain.handle('connect-webrtc', (_e, { ip, hostname }) => {
       nodeIntegration: false
     }
   });
-  rtcViewerTargets.set(viewer.webContents.id, { ip, name: hostname || ip });
-  viewer.on('closed', () => rtcViewerTargets.delete(viewer.webContents.id));
+  const wcId = viewer.webContents.id;
+  rtcViewerTargets.set(wcId, { ip, name: hostname || ip });
+  viewer.on('closed', () => rtcViewerTargets.delete(wcId));
   viewer.loadFile(path.join(__dirname, 'rtc-viewer.html'));
   return { ok: true, target: ip, client: 'webrtc' };
 });
