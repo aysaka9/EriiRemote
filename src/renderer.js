@@ -440,6 +440,7 @@ function renderDeviceDetail() {
           <button class="power-btn" data-pact="reboot">🔄 远程重启 (5秒)</button>
           <button class="power-btn danger" data-pact="shutdown">⏻ 远程关机 (5秒)</button>
           <button class="power-btn" data-pact="cancel" style="grid-column:1/-1;">↩ 取消计划关机/重启</button>
+          <button class="power-btn" id="modalInstallVddBtn" style="grid-column:1/-1;">🖥️ 一键远程安装开源虚拟显示器 (无屏服务器专用)</button>
         ` : `
           <button class="power-btn wake" id="modalWakeBtn">⚡ 发送远程开机魔术包 (Wake-on-LAN)</button>
         `}
@@ -472,6 +473,19 @@ function renderDeviceDetail() {
         }
       });
     });
+
+    const vddModalBtn = document.getElementById('modalInstallVddBtn');
+    if (vddModalBtn) {
+      vddModalBtn.addEventListener('click', async () => {
+        vddModalBtn.disabled = true;
+        vddModalBtn.textContent = '⏳ 正在给目标电脑下载并安装虚拟显示器驱动（约 20 秒）...';
+        const r = await window.eriiApi.installVddRemote(dev.ipv4);
+        vddModalBtn.disabled = false;
+        vddModalBtn.textContent = '🖥️ 一键远程安装开源虚拟显示器 (无屏服务器专用)';
+        if (r && r.ok) { toast(r.message || '虚拟显示器安装成功！'); closeModal(); }
+        else toast((r && r.error) || '远程安装失败');
+      });
+    }
 
     const wakeBtn = document.getElementById('modalWakeBtn');
     if (wakeBtn) {
@@ -1065,6 +1079,13 @@ function renderSettings() {
       </div>
       <div class="form-row switch-row">
         <div>
+          <label style="margin:0;">开源虚拟显示器驱动 (Virtual Display Driver · 无屏主机专用)</label>
+          <div class="hint">为未接显示器的电脑/服务器虚拟出一块 1080P/4K 显示器，彻底解决 WebRTC 无屏幕无法捕获问题</div>
+        </div>
+        <button class="subtle-btn" id="btnInstVddLocal">🖥️ 一键安装到本机</button>
+      </div>
+      <div class="form-row switch-row">
+        <div>
           <label style="margin:0;">Apollo 被控端（可选：SudoVDA 虚拟显示器 + 4K 120Hz 硬件编码）</label>
           <div class="hint">${appData.apolloReady
             ? '✅ 已安装并自动初始化凭证，可直接被控 4K 高刷串流'
@@ -1146,6 +1167,20 @@ function renderSettings() {
       </div>
     </div>
   `;
+
+  const btnInstVdd = document.getElementById('btnInstVddLocal');
+  if (btnInstVdd) {
+    btnInstVdd.addEventListener('click', async () => {
+      btnInstVdd.disabled = true;
+      btnInstVdd.textContent = '安装中...';
+      toast('正在后台下载并安装开源虚拟显示器驱动（约 20 秒）...');
+      const r = await window.eriiApi.installVddLocal();
+      btnInstVdd.disabled = false;
+      btnInstVdd.textContent = '🖥️ 一键安装到本机';
+      if (r && r.ok) toast(r.message || '虚拟显示器安装成功');
+      else toast((r && r.error) || '安装失败');
+    });
+  }
 
   const btnInstApollo = document.getElementById('btnInstApollo');
   if (btnInstApollo) {

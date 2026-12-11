@@ -57,7 +57,10 @@
   <button class="tbtn" id="btnSendText">发送</button>
   <button class="tbtn" id="btnCloseText">✕</button>
 </div>
-<div id="statusMask"><div id="statusMsg">正在建立 WebRTC 硬件加密直连...</div></div>
+<div id="statusMask">
+  <div id="statusMsg" style="max-width:560px;text-align:center;line-height:1.6;">正在建立 WebRTC 硬件加密直连...</div>
+  <button class="tbtn" id="btnInstallRemoteVdd" style="display:none;background:#2563eb;padding:8px 16px;font-size:13px;">🖥️ 一键给目标电脑安装开源虚拟显示器并重连</button>
+</div>
 <div id="stage">
   <video id="remoteVideo" autoplay playsinline muted></video>
 </div>
@@ -157,9 +160,15 @@ async function connect() {
     maxFps: Number(fpsStr) || 60
   });
   if (!ans || !ans.ok) {
-    document.getElementById('statusMsg').textContent = (ans && ans.error) || '连接失败（请确认目标电脑运行 Erii远程-WebRTC）';
+    const errText = (ans && ans.error) || '连接失败（请确认目标电脑运行 Erii远程 v3.0+）';
+    document.getElementById('statusMsg').textContent = errText;
+    const vddBtn = document.getElementById('btnInstallRemoteVdd');
+    if (errText.includes('无可用桌面') || errText.includes('无法捕获')) {
+      vddBtn.style.display = 'inline-block';
+    }
     return;
   }
+  document.getElementById('btnInstallRemoteVdd').style.display = 'none';
   await pc.setRemoteDescription({ type: ans.type || 'answer', sdp: ans.sdp });
 
   clearInterval(statsTimer);
@@ -258,6 +267,23 @@ document.getElementById('btnFull').addEventListener('click', () => {
 document.getElementById('btnScreenOff').addEventListener('click', () => {
   if (target) window.rtcBridge.remotePower(target.ip, 'screen_off');
 });
+document.getElementById('btnInstallRemoteVdd').addEventListener('click', async () => {
+  if (!target) return;
+  const btn = document.getElementById('btnInstallRemoteVdd');
+  btn.disabled = true;
+  btn.textContent = '⏳ 正在给目标电脑安装开源虚拟显示器驱动（约 20 秒）...';
+  const r = await window.rtcBridge.installVddRemote(target.ip);
+  btn.disabled = false;
+  btn.textContent = '🖥️ 一键给目标电脑安装开源虚拟显示器并重连';
+  if (r && r.ok) {
+    document.getElementById('statusMsg').textContent = '虚拟显示器已安装成功，正在自动重新连接...';
+    btn.style.display = 'none';
+    setTimeout(() => connect(), 1500);
+  } else {
+    document.getElementById('statusMsg').textContent = (r && r.error) || '远程安装失败';
+  }
+});
+
 document.getElementById('btnDisc').addEventListener('click', () => {
   if (target) window.rtcBridge.stopPeerSession(target.ip);
   window.close();

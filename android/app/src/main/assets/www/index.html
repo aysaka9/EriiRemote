@@ -880,7 +880,8 @@ function openPowerSheet() {
         <button class="btn btn-sec" onclick="doPower('reboot',true)">🔄 重启</button>
         <button class="btn btn-danger" onclick="doPower('shutdown',true)">⏻ 关机</button>
       </div>
-      <button class="btn btn-sec" style="margin-bottom:12px;" onclick="doPower('cancel')">↩ 取消计划关机</button>
+      <button class="btn btn-sec" style="margin-bottom:8px;" onclick="doPower('cancel')">↩ 取消计划关机</button>
+      <button class="btn btn-primary" style="margin-bottom:12px;" onclick="installRemoteVddMobile()">🖥️ 一键远程安装开源虚拟显示器</button>
     ` : `
       <button class="btn btn-primary" style="margin-bottom:12px;" onclick="wakeFromInput()">⚡ 发送远程开机魔术包 (WOL)</button>
     `}
@@ -889,6 +890,15 @@ function openPowerSheet() {
       <input class="input" id="sheetMac" value="${esc(dev.mac || '')}" placeholder="AA:BB:CC:DD:EE:FF" />
     </div>
   `);
+}
+
+async function installRemoteVddMobile() {
+  const dev = getCurDev();
+  if (!dev || !dev.online) return toast('设备离线');
+  toast('正在远程给目标电脑安装虚拟显示器驱动（约 20 秒）...');
+  const r = await apiCall(dev.ipv4, 'POST', '/api/vdd/install', {}, 125000);
+  if (r.status === 200 && r.data && r.data.ok) { toast('✅ 虚拟显示器已安装完成，现在可直接 WebRTC 连接！'); closeModal(); }
+  else toast((r.data && r.data.error) || r.error || '远程安装失败（需目标机 v3.0.4+）');
 }
 
 async function doPower(act, needConfirm = false) {

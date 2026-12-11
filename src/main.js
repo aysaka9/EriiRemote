@@ -492,6 +492,55 @@ function getShareDir() {
   return dir;
 }
 
+let vddInstallInProgress = false;
+
+function installVirtualDisplayDriverLocal() {
+  return new Promise((resolve) => {
+    if (vddInstallInProgress) return resolve({ ok: false, error: '虚拟显示器驱动正在安装中，请稍候约 20 秒...' });
+    vddInstallInProgress = true;
+    writeLog('INFO', 'Starting silent Virtual Display Driver (VDD) installation...');
+    const ps = [
+      '$ErrorActionPreference = "Stop"',
+      'Add-Type -AssemblyName System.IO.Compression.FileSystem',
+      '$tempDir = Join-Path $env:TEMP ("EriiVDD_" + [DateTimeOffset]::UtcNow.ToUnixTimeSeconds())',
+      'New-Item -ItemType Directory -Path $tempDir -Force | Out-Null',
+      '$nefUrl = "https://github.com/nefarius/nefcon/releases/download/v1.14.0/nefcon_v1.14.0.zip"',
+      '$drvUrl = "https://github.com/VirtualDrivers/Virtual-Display-Driver/releases/download/25.7.23/VirtualDisplayDriver-x86.Driver.Only.zip"',
+      '$nefZip = Join-Path $tempDir "nefcon.zip"',
+      '$drvZip = Join-Path $tempDir "driver.zip"',
+      'Invoke-WebRequest -Uri $nefUrl -OutFile $nefZip -UseBasicParsing',
+      '[System.IO.Compression.ZipFile]::ExtractToDirectory($nefZip, $tempDir)',
+      'Invoke-WebRequest -Uri $drvUrl -OutFile $drvZip -UseBasicParsing',
+      '[System.IO.Compression.ZipFile]::ExtractToDirectory($drvZip, $tempDir)',
+      '$catFile = Get-ChildItem -Path $tempDir -Filter "mttvdd.cat" -Recurse | Select-Object -First 1',
+      '$infFile = Get-ChildItem -Path $tempDir -Filter "MttVDD.inf" -Recurse | Select-Object -First 1',
+      'if (-not $catFile -or -not $infFile) { throw "未在驱动包中找到 MttVDD.inf / mttvdd.cat" }',
+      '$certs = New-Object System.Security.Cryptography.X509Certificates.X509Certificate2Collection',
+      '$certs.Import([System.IO.File]::ReadAllBytes($catFile.FullName))',
+      '$certsDir = Join-Path $tempDir "certs"; New-Item -ItemType Directory -Path $certsDir -Force | Out-Null',
+      'foreach ($c in $certs) { $cf = Join-Path $certsDir ($c.Thumbprint + ".cer"); [System.IO.File]::WriteAllBytes($cf, $c.Export([System.Security.Cryptography.X509Certificates.X509ContentType]::Cert)); Import-Certificate -FilePath $cf -CertStoreLocation "Cert:\\LocalMachine\\TrustedPublisher" | Out-Null }',
+      '$nefExe = Join-Path $tempDir "x64\\nefconw.exe"',
+      '& $nefExe --remove-device-node --hardware-id Root\\MttVDD --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 2>$null | Out-Null',
+      '& $nefExe --create-device-node --class-name Display --class-guid 4d36e968-e325-11ce-bfc1-08002be10318 --hardware-id Root\\MttVDD | Out-Null',
+      '& $nefExe --install-driver --inf-path $infFile.FullName | Out-Null',
+      'Start-Sleep -Seconds 3',
+      'Remove-Item -Path $tempDir -Recurse -Force -ErrorAction SilentlyContinue',
+      'Write-Output "VDD_INSTALL_OK"'
+    ].join('; ');
+    execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 120000 }, (err, stdout, stderr) => {
+      vddInstallInProgress = false;
+      const out = String(stdout || '');
+      if (!err && out.includes('VDD_INSTALL_OK')) {
+        writeLog('INFO', 'Virtual Display Driver (VDD) installed successfully');
+        return resolve({ ok: true, message: '✅ 开源虚拟显示器驱动 (VDD) 已安装完成！无屏主机现已虚拟出 1080P/4K 显示器，可直接 WebRTC 连接。' });
+      }
+      const errMsg = String(stderr || (err && err.message) || out || '安装失败').trim().slice(-240);
+      writeLog('ERROR', `VDD install failed: ${errMsg}`);
+      resolve({ ok: false, error: `虚拟显示器安装失败：${errMsg}` });
+    });
+  });
+}
+
 function getAuthToken(cfg) {
   const name = (cfg && cfg.network_name ? cfg.network_name : '').trim();
   const secret = (cfg && cfg.network_secret ? cfg.network_secret : '').trim();
@@ -915,6 +964,14 @@ function startControlServer() {
         const r = await submitApolloPinLocal(pin, user, pass);
         return sendJson(r.ok ? 200 : 500, r);
       });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/vdd/install') {
+      if (data.config.allow_remote_power === false) {
+        return sendJson(403, { ok: false, error: '目标设备已关闭远程控制权限' });
+      }
+      installVirtualDisplayDriverLocal().then((r) => sendJson(r.ok ? 200 : 500, r));
       return;
     }
 
@@ -2465,6 +2522,14 @@ ipcMain.handle('apollo-pair-peer', async (_e, { ip, pin }) => {
 });
 ipcMain.handle('install-apollo-now', () => ensureApolloInstalled());
 ipcMain.handle('install-moonlight-now', () => ensureMoonlightInstalled());
+ipcMain.handle('install-vdd-local', () => installVirtualDisplayDriverLocal());
+ipcMain.handle('install-vdd-remote', async (_e, ip) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false, error: '请先配置局域网密钥' };
+  const res = await httpJsonRequest(ip, 'POST', '/api/vdd/install', {}, token, 125000);
+  if (res.status === 200 && res.data && res.data.ok) return res.data;
+  return { ok: false, error: (res.data && res.data.error) || res.error || '远程安装失败（请确认目标电脑已升级至 v3.0.4+ 且能访问 GitHub）' };
+});
 
 ipcMain.handle('connect-rdp', async (_e, payload) => {
   const ip = typeof payload === 'string' ? payload : (payload && payload.ip);

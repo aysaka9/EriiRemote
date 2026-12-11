@@ -12,5 +12,6 @@ contextBridge.exposeInMainWorld('rtcBridge', {
   getViewerTarget: () => ipcRenderer.invoke('rtc-viewer-target'),
   sendOfferToPeer: (ip, offer) => ipcRenderer.invoke('rtc-send-offer', { ip, offer }),
   stopPeerSession: (ip) => ipcRenderer.invoke('rtc-stop-peer', ip),
-  remotePower: (ip, action) => ipcRenderer.invoke('remote-power', { ip, action })
+  remotePower: (ip, action) => ipcRenderer.invoke('remote-power', { ip, action }),
+  installVddRemote: (ip) => ipcRenderer.invoke('install-vdd-remote', ip)
 });
