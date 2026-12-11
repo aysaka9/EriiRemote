@@ -98,6 +98,7 @@ jobs:
 
           git clone --depth 1 https://github.com/EasyTier/EasyTier.git /tmp/EasyTier
           cd /tmp/EasyTier/easytier-contrib/easytier-android-jni
+          rustup target add aarch64-linux-android
           cargo ndk -t arm64-v8a build --release
 
           mkdir -p "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a"
