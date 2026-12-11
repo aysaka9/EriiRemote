@@ -73,6 +73,7 @@ jobs:
           toolchain: stable
           target: aarch64-linux-android
           cache: false
+          rustflags: ''
 
       - name: Setup protoc
         if: steps.cache-jni.outputs.cache-hit != 'true'
@@ -104,7 +105,7 @@ jobs:
           git clone --depth 1 https://github.com/EasyTier/EasyTier.git /tmp/EasyTier
           cd /tmp/EasyTier/easytier-contrib/easytier-android-jni
           rustup target add aarch64-linux-android
-          cargo ndk -t arm64-v8a -p 24 build --release
+          cargo ndk -t arm64-v8a -P 24 build --release
 
           mkdir -p "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a"
           cp /tmp/EasyTier/target/aarch64-linux-android/release/libeasytier_android_jni.so "${GITHUB_WORKSPACE}/android/app/src/main/jniLibs/arm64-v8a/"
