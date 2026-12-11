@@ -34,5 +34,7 @@ contextBridge.exposeInMainWorld('eriiApi', {
   portMapList: () => ipcRenderer.invoke('port-map-list'),
   portMapStart: (rule) => ipcRenderer.invoke('port-map-start', rule),
   portMapStop: (id) => ipcRenderer.invoke('port-map-stop', id),
-  portMapDelete: (id) => ipcRenderer.invoke('port-map-delete', id)
+  portMapDelete: (id) => ipcRenderer.invoke('port-map-delete', id),
+  onWindowVisibility: (cb) => ipcRenderer.on('window-visibility', (_e, visible) => cb(visible)),
+  getMobilePairCode: () => ipcRenderer.invoke('get-mobile-pair-code')
 });

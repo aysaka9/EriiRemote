@@ -2,6 +2,8 @@ let appData = { config: {}, aliases: {}, favorites: [], knownDevices: {}, quickL
 let peerState = { ok: false, local: null, peers: [], relays: [], engineMode: 'stopped' };
 let activeView = 'device'; // 'device' | 'all' | 'direct' | 'favorites' | 'settings'
 let selectedKey = null;
+let windowVisible = true;
+const metricsCache = new Map(); // ip -> { ts, data }
 
 function toast(msg) {
   const el = document.getElementById('toast');
@@ -519,7 +521,7 @@ function renderDeviceDetail() {
   }
 
   if (dev.online && !dev.isNas && window.eriiApi.getPeerMetrics) {
-    window.eriiApi.getPeerMetrics(dev.ipv4).then((m) => {
+    const applyMetrics = (m) => {
       const cpuEl = document.getElementById('mCpu');
       if (!cpuEl) return;
       if (!m || !m.ok) {
@@ -532,7 +534,17 @@ function renderDeviceDetail() {
       document.getElementById('mMemBar').style.width = `${m.memPercent}%`;
       document.getElementById('mDisk').textContent = m.diskC || '-';
       document.getElementById('mUp').textContent = formatUptime(m.uptimeSec || 0);
-    });
+    };
+    const cached = metricsCache.get(dev.ipv4);
+    if (cached && Date.now() - cached.ts < 15000) {
+      applyMetrics(cached.data);
+    } else {
+      if (cached) applyMetrics(cached.data);
+      window.eriiApi.getPeerMetrics(dev.ipv4).then((m) => {
+        metricsCache.set(dev.ipv4, { ts: Date.now(), data: m });
+        applyMetrics(m);
+      });
+    }
   }
 
   function openRemoteTerminalModal(targetDev) {
@@ -1071,6 +1083,7 @@ function renderSettings() {
       <div style="display:flex;gap:10px;margin-top:18px;flex-wrap:wrap;">
         <button class="btn-primary" id="btnSaveCfg">保存并连接</button>
         <button class="btn-sec" id="btnRestartEngine">重启组网引擎</button>
+        <button class="btn-sec" id="btnCopyMobilePair">📱 复制安卓配对码</button>
         <button class="btn-sec" id="btnCheckUpdate">🔄 检查局域网更新</button>
         <button class="btn-sec" id="btnOpenLog">📄 查看运行日志</button>
       </div>
@@ -1127,6 +1140,13 @@ function renderSettings() {
     await window.eriiApi.restartEngine();
     toast('已触发引擎重连');
     setTimeout(() => refreshPeers(false), 1800);
+  });
+
+  document.getElementById('btnCopyMobilePair').addEventListener('click', async () => {
+    const res = await window.eriiApi.getMobilePairCode();
+    if (!res || !res.ok) return toast((res && res.error) || '生成配对码失败');
+    navigator.clipboard.writeText(res.code);
+    toast('已复制安卓配对码！在 Erii 远程手机端「设置 → 一键导入配对码」粘贴即可');
   });
 
   document.getElementById('btnCheckUpdate').addEventListener('click', async () => {
@@ -1229,5 +1249,15 @@ window.refreshPeers = refreshPeers;
     });
   }
   await refreshPeers(false);
-  setInterval(() => refreshPeers(false), 5000);
+  if (window.eriiApi.onWindowVisibility) {
+    window.eriiApi.onWindowVisibility((visible) => {
+      windowVisible = Boolean(visible);
+      if (windowVisible) refreshPeers(false);
+    });
+  }
+  // Only poll from renderer while window is visible; when minimized to tray, main-process 60s watchdog handles everything at ~0% CPU
+  setInterval(() => {
+    if (!windowVisible || document.hidden) return;
+    refreshPeers(false);
+  }, 8000);
 })();

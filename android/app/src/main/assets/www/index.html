@@ -1,0 +1,834 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+<title>Erii 远程</title>
+<style>
+  :root {
+    --bg: #f5f7fb;
+    --card: #ffffff;
+    --border: #e7ecf3;
+    --text: #111827;
+    --sub: #64748b;
+    --muted: #94a3b8;
+    --blue: #2563eb;
+    --blue-soft: #eff6ff;
+    --green: #16a34a;
+    --danger: #dc2626;
+    --radius: 16px;
+  }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; height: 100%; background: var(--bg);
+    color: var(--text); font-family: -apple-system, "PingFang SC", "Noto Sans SC", sans-serif;
+    overflow: hidden;
+  }
+  .app { display: flex; flex-direction: column; height: 100%; }
+  .topbar {
+    height: 54px; padding: 0 16px; display: flex; align-items: center; justify-content: space-between;
+    background: var(--bg); flex-shrink: 0;
+  }
+  .brand { display: flex; align-items: center; gap: 8px; font-weight: 800; font-size: 17px; }
+  .brand-badge {
+    width: 28px; height: 28px; border-radius: 9px; background: linear-gradient(135deg,#2563eb,#4f46e5);
+    color: #fff; display: flex; align-items: center; justify-content: center; font-size: 14px; font-weight: 800;
+  }
+  .pill {
+    display: inline-flex; align-items: center; gap: 6px; padding: 5px 11px; border-radius: 999px;
+    background: var(--card); border: 1px solid var(--border); font-size: 12px; color: var(--sub);
+  }
+  .dot { width: 8px; height: 8px; border-radius: 50%; background: #94a3b8; }
+  .dot.on { background: var(--green); }
+  .dot.warn { background: #f59e0b; }
+
+  .content { flex: 1; overflow-y: auto; padding: 8px 16px 20px; }
+  .tabbar {
+    height: 60px; background: var(--card); border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-around; flex-shrink: 0;
+    padding-bottom: env(safe-area-inset-bottom, 0px);
+  }
+  .tab-btn {
+    border: none; background: transparent; display: flex; flex-direction: column; align-items: center;
+    gap: 3px; font-size: 11px; color: var(--sub); padding: 6px 16px; font-weight: 600;
+  }
+  .tab-btn.active { color: var(--blue); }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: var(--radius);
+    padding: 14px 16px; margin-bottom: 12px;
+  }
+  .dev-card { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .dev-card:active { transform: scale(0.99); background: #fafcff; }
+  .dev-ico {
+    width: 42px; height: 42px; border-radius: 12px; background: var(--blue-soft); color: var(--blue);
+    display: flex; align-items: center; justify-content: center; font-weight: 800; font-size: 16px; flex-shrink: 0;
+  }
+  .dev-ico.nas { background: #ecfeff; color: #0891b2; }
+  .dev-ico.off { background: #f1f5f9; color: #94a3b8; }
+  .dev-info { flex: 1; min-width: 0; }
+  .dev-title { font-size: 15px; font-weight: 700; display: flex; align-items: center; gap: 6px; }
+  .dev-sub { font-size: 12px; color: var(--sub); margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .tag {
+    font-size: 10px; padding: 2px 7px; border-radius: 999px; background: #dcfce7; color: #15803d; font-weight: 700;
+  }
+  .tag.off { background: #f1f5f9; color: #64748b; }
+  .tag.ver { background: #eff6ff; color: #2563eb; }
+
+  .hero {
+    border-radius: 18px; padding: 22px 18px; color: #fff; margin-bottom: 12px;
+    background: linear-gradient(135deg, #2563eb 0%, #4f46e5 100%);
+    box-shadow: 0 8px 24px rgba(37,99,235,0.22);
+  }
+  .hero.nas { background: linear-gradient(135deg, #0891b2 0%, #0284c7 100%); }
+  .hero.off { background: linear-gradient(135deg, #475569 0%, #334155 100%); box-shadow: none; }
+  .hero-cta { font-size: 18px; font-weight: 800; }
+  .hero-sub { font-size: 12px; opacity: 0.88; margin-top: 6px; }
+
+  .metrics-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; margin-bottom: 12px; }
+  .m-box { background: var(--card); border: 1px solid var(--border); border-radius: 12px; padding: 10px 12px; }
+  .m-lbl { font-size: 11px; color: var(--muted); }
+  .m-val { font-size: 14px; font-weight: 700; margin-top: 3px; }
+  .m-bar { height: 4px; border-radius: 4px; background: #e2e8f0; margin-top: 6px; overflow: hidden; }
+  .m-bar > span { display: block; height: 100%; background: var(--blue); border-radius: 4px; }
+
+  .tool-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; margin-bottom: 12px; }
+  .tool-card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 14px;
+    padding: 14px; text-align: left; display: flex; flex-direction: column; gap: 4px;
+  }
+  .tool-card:active { background: #f8fafc; }
+  .tool-t { font-size: 14px; font-weight: 700; color: var(--text); }
+  .tool-d { font-size: 11px; color: var(--sub); }
+
+  .btn {
+    border: none; border-radius: 12px; padding: 11px 16px; font-size: 14px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center; gap: 6px; width: 100%;
+  }
+  .btn-primary { background: var(--blue); color: #fff; }
+  .btn-sec { background: #eef2f7; color: var(--text); }
+  .btn-danger { background: #fee2e2; color: var(--danger); }
+  .btn-sm { width: auto; padding: 7px 12px; font-size: 12px; border-radius: 10px; }
+
+  .field { margin-bottom: 12px; }
+  .field label { display: block; font-size: 12px; font-weight: 600; color: var(--sub); margin-bottom: 5px; }
+  .input, .textarea {
+    width: 100%; border: 1px solid #dbe2ec; border-radius: 11px; padding: 10px 12px;
+    font-size: 14px; background: #fff; color: var(--text); outline: none;
+  }
+  .textarea { min-height: 92px; resize: vertical; font-family: monospace; font-size: 12px; }
+  .hint { font-size: 11px; color: var(--muted); margin-top: 4px; line-height: 1.5; }
+
+  .modal-mask {
+    position: fixed; inset: 0; background: rgba(15,23,42,0.45); display: none;
+    align-items: flex-end; justify-content: center; z-index: 50;
+  }
+  .modal-mask.show { display: flex; }
+  .modal-sheet {
+    width: 100%; max-height: 85vh; background: #fff; border-radius: 20px 20px 0 0;
+    padding: 18px 16px 24px; overflow-y: auto;
+  }
+  .modal-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .modal-title { font-size: 16px; font-weight: 800; margin: 0; }
+
+  .term-box {
+    background: #0f172a; color: #e2e8f0; border-radius: 12px; padding: 12px;
+    font-family: monospace; font-size: 12px; line-height: 1.5; height: 260px;
+    overflow-y: auto; white-space: pre-wrap; word-break: break-all; margin-bottom: 10px;
+  }
+  .ft-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 10px 0; border-bottom: 1px solid var(--border);
+  }
+  .ft-row:last-child { border-bottom: none; }
+
+  .toast {
+    position: fixed; left: 50%; bottom: 78px; transform: translateX(-50%);
+    background: rgba(17,24,39,0.92); color: #fff; padding: 9px 16px; border-radius: 999px;
+    font-size: 12px; max-width: 88vw; text-align: center; opacity: 0; pointer-events: none;
+    transition: opacity .2s; z-index: 99;
+  }
+  .toast.show { opacity: 1; }
+  .back-row { display: flex; align-items: center; gap: 8px; margin-bottom: 12px; }
+</style>
+</head>
+<body>
+<div class="app">
+  <div class="topbar">
+    <div class="brand">
+      <div class="brand-badge">E</div>
+      <span>Erii 远程</span>
+    </div>
+    <button class="pill" id="btnTopStatus" onclick="refreshDevices(true)">
+      <span class="dot" id="topDot"></span>
+      <span id="topStatusText">点击刷新</span>
+    </button>
+  </div>
+
+  <div class="content" id="mainContent"></div>
+
+  <div class="tabbar">
+    <button class="tab-btn active" id="tabDevices" onclick="switchTab('devices')">
+      <span style="font-size:18px;">💻</span><span>设备</span>
+    </button>
+    <button class="tab-btn" id="tabDirect" onclick="switchTab('direct')">
+      <span style="font-size:18px;">⚡</span><span>直连</span>
+    </button>
+    <button class="tab-btn" id="tabSettings" onclick="switchTab('settings')">
+      <span style="font-size:18px;">⚙️</span><span>设置</span>
+    </button>
+  </div>
+</div>
+
+<div class="modal-mask" id="modalMask" onclick="if(event.target.id==='modalMask')closeModal()">
+  <div class="modal-sheet" id="modalSheet"></div>
+</div>
+<div class="toast" id="toast"></div>
+
+<script>
+const hasNative = typeof window.EriiAndroid !== 'undefined';
+let cfg = { network_name: '', network_secret: '', anchor_ip: '', nas_http_port: 5666, nas_https_port: 5667, knownDevices: {}, aliases: {} };
+let devices = [];
+let activeTab = 'devices';
+let selectedKey = null;
+let reqSeq = 1;
+const pendingReqs = new Map();
+
+function toast(msg) {
+  const el = document.getElementById('toast');
+  el.textContent = msg;
+  el.classList.add('show');
+  clearTimeout(window._tt);
+  window._tt = setTimeout(() => el.classList.remove('show'), 2500);
+}
+
+function esc(s) {
+  return String(s || '').replace(/[&<>"']/g, c => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[c]));
+}
+
+function loadCfg() {
+  try {
+    const raw = hasNative ? window.EriiAndroid.loadConfig() : (localStorage.getItem('erii_cfg') || '{}');
+    cfg = { ...cfg, ...JSON.parse(raw || '{}') };
+  } catch {}
+}
+
+function saveCfg() {
+  const s = JSON.stringify(cfg);
+  if (hasNative) window.EriiAndroid.saveConfig(s);
+  else localStorage.setItem('erii_cfg', s);
+}
+
+function getToken() {
+  const n = (cfg.network_name || '').trim();
+  const s = (cfg.network_secret || '').trim();
+  if (!n || !s) return '';
+  if (hasNative) return window.EriiAndroid.sha256(`${n}:${s}:erii-power-v1`);
+  return '';
+}
+
+window.__onHttpResponse = (res) => {
+  const cb = pendingReqs.get(res.id);
+  if (!cb) return;
+  pendingReqs.delete(res.id);
+  let data = {};
+  try { data = JSON.parse(res.body || '{}'); } catch {}
+  cb({ status: res.status || 0, data, error: res.error || '' });
+};
+
+function apiCall(ip, method, path, bodyObj, timeoutMs = 5000) {
+  return new Promise((resolve) => {
+    const token = getToken();
+    if (!token) return resolve({ status: 0, error: '请先在设置页配置局域网名称和密钥' });
+    const id = 'r_' + (reqSeq++);
+    pendingReqs.set(id, resolve);
+    const url = `http://${ip}:17988${path}`;
+    const body = bodyObj ? JSON.stringify(bodyObj) : '';
+    if (hasNative) {
+      window.EriiAndroid.httpRequest(id, method, url, token, body, timeoutMs);
+    } else {
+      resolve({ status: 0, error: '仅限安卓 App 内运行' });
+    }
+  });
+}
+
+function isNas(d) {
+  const name = (d.hostname || '').toLowerCase();
+  return name.includes('nas') || name.includes('fnos') || name.includes('synology') || name.includes('unraid');
+}
+
+function setTopStatus(ok, text) {
+  const dot = document.getElementById('topDot');
+  dot.className = 'dot ' + (ok ? 'on' : 'warn');
+  document.getElementById('topStatusText').textContent = text;
+}
+
+async function refreshDevices(showMsg = false) {
+  if (!cfg.network_name || !cfg.network_secret || !cfg.anchor_ip) {
+    setTopStatus(false, '未配对');
+    render();
+    return;
+  }
+  setTopStatus(false, '同步中...');
+  const res = await apiCall(cfg.anchor_ip.trim(), 'GET', '/api/peers', null, 5000);
+  if (res.status !== 200 || !res.data || !res.data.ok) {
+    setTopStatus(false, '未连上锚点');
+    if (showMsg) toast(res.error || '无法连接锚点电脑，请先打开 EasyTier VPN');
+    buildDeviceListFromCache();
+    render();
+    return;
+  }
+  const d = res.data;
+  if (d.knownDevices) cfg.knownDevices = { ...cfg.knownDevices, ...d.knownDevices };
+  if (d.aliases) cfg.aliases = { ...cfg.aliases, ...d.aliases };
+  if (d.nas_http_port) cfg.nas_http_port = d.nas_http_port;
+  if (d.nas_https_port) cfg.nas_https_port = d.nas_https_port;
+  saveCfg();
+
+  const map = new Map();
+  const allOnline = [];
+  if (d.local && d.local.ipv4) allOnline.push({ ...d.local, cost: 'Local', lat_ms: '1' });
+  for (const p of (d.peers || [])) allOnline.push(p);
+
+  for (const p of allOnline) {
+    const key = p.hostname || p.ipv4;
+    const known = (cfg.knownDevices && cfg.knownDevices[key]) || {};
+    map.set(key, {
+      key,
+      hostname: p.hostname || p.ipv4,
+      displayName: (cfg.aliases && cfg.aliases[key]) || p.hostname || p.ipv4,
+      ipv4: p.ipv4,
+      mac: known.mac || '',
+      appVersion: known.appVersion || (p.cost === 'Local' ? (d.appVersion || '') : ''),
+      online: true,
+      cost: p.cost || 'p2p',
+      lat: p.lat_ms && p.lat_ms !== '-' ? `${Number(p.lat_ms).toFixed(0)}ms` : '',
+      isNas: isNas(p)
+    });
+  }
+  for (const [key, info] of Object.entries(cfg.knownDevices || {})) {
+    if (!map.has(key)) {
+      map.set(key, {
+        key,
+        hostname: info.hostname || key,
+        displayName: (cfg.aliases && cfg.aliases[key]) || info.hostname || key,
+        ipv4: info.ipv4 || '',
+        mac: info.mac || '',
+        appVersion: info.appVersion || '',
+        online: false,
+        cost: 'offline',
+        lat: '',
+        isNas: isNas(info)
+      });
+    }
+  }
+  devices = Array.from(map.values()).sort((a, b) => Number(b.online) - Number(a.online) || a.displayName.localeCompare(b.displayName));
+  const onlineCount = devices.filter(x => x.online).length;
+  setTopStatus(true, `${onlineCount} 台在线`);
+  if (showMsg) toast(`已同步 ${onlineCount} 台在线设备`);
+  render();
+}
+
+function buildDeviceListFromCache() {
+  const list = [];
+  for (const [key, info] of Object.entries(cfg.knownDevices || {})) {
+    list.push({
+      key, hostname: info.hostname || key,
+      displayName: (cfg.aliases && cfg.aliases[key]) || info.hostname || key,
+      ipv4: info.ipv4 || '', mac: info.mac || '', appVersion: info.appVersion || '',
+      online: false, cost: 'offline', lat: '', isNas: isNas(info)
+    });
+  }
+  devices = list;
+}
+
+function switchTab(t) {
+  activeTab = t;
+  selectedKey = null;
+  document.getElementById('tabDevices').classList.toggle('active', t === 'devices');
+  document.getElementById('tabDirect').classList.toggle('active', t === 'direct');
+  document.getElementById('tabSettings').classList.toggle('active', t === 'settings');
+  render();
+}
+
+function render() {
+  const el = document.getElementById('mainContent');
+  if (activeTab === 'devices') {
+    if (selectedKey) return renderDeviceDetail(el);
+    return renderDeviceList(el);
+  }
+  if (activeTab === 'direct') return renderDirect(el);
+  return renderSettings(el);
+}
+
+function renderDeviceList(el) {
+  if (!cfg.network_name || !cfg.anchor_ip) {
+    el.innerHTML = `
+      <div class="card" style="text-align:center;padding:28px 18px;">
+        <div style="font-size:36px;margin-bottom:8px;">📱</div>
+        <div style="font-size:16px;font-weight:800;margin-bottom:6px;">欢迎使用 Erii 远程安卓版</div>
+        <div style="font-size:13px;color:var(--sub);line-height:1.6;margin-bottom:16px;">
+          1. 在电脑端 Erii 远程「设置 → 复制安卓配对码」<br/>
+          2. 手机开启 EasyTier VPN 连入同一局域网<br/>
+          3. 在下方设置页一键粘贴配对码即可自动同步全部设备
+        </div>
+        <button class="btn btn-primary" onclick="switchTab('settings')">前往一键配对</button>
+      </div>`;
+    return;
+  }
+  if (!devices.length) {
+    el.innerHTML = `
+      <div class="card" style="text-align:center;padding:28px 18px;">
+        <div style="font-size:15px;font-weight:700;margin-bottom:6px;">暂未获取到设备列表</div>
+        <div style="font-size:12px;color:var(--sub);margin-bottom:14px;">请确认手机已打开 EasyTier VPN，且锚点电脑 ${esc(cfg.anchor_ip)} 在线。</div>
+        <div style="display:flex;gap:8px;">
+          <button class="btn btn-sec" onclick="openEasyTierApp()">打开 EasyTier</button>
+          <button class="btn btn-primary" onclick="refreshDevices(true)">重新刷新</button>
+        </div>
+      </div>`;
+    return;
+  }
+  el.innerHTML = devices.map(d => `
+    <div class="card dev-card" onclick="openDevice('${esc(d.key)}')">
+      <div class="dev-ico ${d.online ? (d.isNas ? 'nas' : '') : 'off'}">${d.isNas ? 'NAS' : 'PC'}</div>
+      <div class="dev-info">
+        <div class="dev-title">
+          <span>${esc(d.displayName)}</span>
+          <span class="tag ${d.online ? '' : 'off'}">${d.online ? (d.lat || '在线') : '离线'}</span>
+          ${d.appVersion ? `<span class="tag ver">v${esc(d.appVersion)}</span>` : ''}
+        </div>
+        <div class="dev-sub">${esc(d.ipv4 || '无 IP')}${d.mac ? ' · ' + esc(d.mac) : ''}</div>
+      </div>
+      <div style="color:var(--muted);font-size:18px;">›</div>
+    </div>
+  `).join('');
+}
+
+function openDevice(key) {
+  selectedKey = key;
+  render();
+}
+
+function formatUptime(sec) {
+  const d = Math.floor(sec / 86400), h = Math.floor((sec % 86400) / 3600), m = Math.floor((sec % 3600) / 60);
+  if (d > 0) return `${d}天 ${h}小时`;
+  if (h > 0) return `${h}小时 ${m}分`;
+  return `${m}分钟`;
+}
+
+function renderDeviceDetail(el) {
+  const dev = devices.find(d => d.key === selectedKey);
+  if (!dev) { selectedKey = null; return render(); }
+  const cta = dev.online ? (dev.isNas ? '打开 NAS 管理后台 →' : '进入远程桌面 (RDP) →') : '⚡ 远程开机 (WOL)';
+  const sub = dev.online
+    ? (dev.isNas ? `http://${dev.ipv4}:${cfg.nas_http_port || 5666}` : `微软远程桌面直连 · ${dev.ipv4}`)
+    : (dev.mac ? `MAC: ${dev.mac} · 经在线节点协同唤醒` : '未记录 MAC 地址，可点电源管理手动绑定');
+
+  el.innerHTML = `
+    <div class="back-row">
+      <button class="btn btn-sec btn-sm" onclick="selectedKey=null;render()">← 返回</button>
+      <div style="font-size:16px;font-weight:800;flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(dev.displayName)}</div>
+      <span class="tag ${dev.online ? '' : 'off'}">${dev.online ? '在线' : '离线'}</span>
+    </div>
+
+    <div class="hero ${dev.online ? (dev.isNas ? 'nas' : '') : 'off'}" onclick="onHeroClick()">
+      <div class="hero-cta">${cta}</div>
+      <div class="hero-sub">${esc(sub)}</div>
+    </div>
+
+    ${dev.online && !dev.isNas ? `
+    <div class="metrics-grid">
+      <div class="m-box"><div class="m-lbl">CPU 占用</div><div class="m-val" id="mCpu">检测中...</div><div class="m-bar"><span id="mCpuBar" style="width:0%"></span></div></div>
+      <div class="m-box"><div class="m-lbl">内存使用</div><div class="m-val" id="mMem">-</div><div class="m-bar"><span id="mMemBar" style="width:0%"></span></div></div>
+      <div class="m-box"><div class="m-lbl">C 盘可用</div><div class="m-val" id="mDisk">-</div></div>
+      <div class="m-box"><div class="m-lbl">运行时长</div><div class="m-val" id="mUp">-</div></div>
+    </div>` : ''}
+
+    <div class="tool-grid">
+      <button class="tool-card" onclick="openFilesSheet()"><span class="tool-t">📂 文件互传</span><span class="tool-d">浏览/下载/上传手机文件</span></button>
+      <button class="tool-card" onclick="openTermSheet()"><span class="tool-t">⌨️ 远程终端</span><span class="tool-d">免 SSH 执行 PowerShell</span></button>
+      <button class="tool-card" onclick="openClipSheet()"><span class="tool-t">📋 剪贴板互传</span><span class="tool-d">手机与电脑秒传文字</span></button>
+      <button class="tool-card" onclick="openPowerSheet()"><span class="tool-t">⏻ 电源与隐私</span><span class="tool-d">息屏/静音/锁屏/开关机</span></button>
+      <button class="tool-card" onclick="openMoonlight()"><span class="tool-t">🎮 游戏串流</span><span class="tool-d">唤起 Moonlight / Artemis</span></button>
+      <button class="tool-card" onclick="copyIp('${esc(dev.ipv4)}')"><span class="tool-t">🔗 复制虚拟 IP</span><span class="tool-d">${esc(dev.ipv4 || '无')}</span></button>
+    </div>
+  `;
+
+  if (dev.online && !dev.isNas) {
+    apiCall(dev.ipv4, 'GET', '/api/metrics', null, 3500).then(res => {
+      const cpuEl = document.getElementById('mCpu');
+      if (!cpuEl) return;
+      if (res.status !== 200 || !res.data || !res.data.ok) { cpuEl.textContent = '需电脑端 v2.0+'; return; }
+      const m = res.data;
+      cpuEl.textContent = `${m.cpuPercent}% (${m.cpuCores}核)`;
+      document.getElementById('mCpuBar').style.width = `${m.cpuPercent}%`;
+      document.getElementById('mMem').textContent = `${m.memUsedGb}/${m.memTotalGb}G (${m.memPercent}%)`;
+      document.getElementById('mMemBar').style.width = `${m.memPercent}%`;
+      document.getElementById('mDisk').textContent = m.diskC || '-';
+      document.getElementById('mUp').textContent = formatUptime(m.uptimeSec || 0);
+    });
+  }
+}
+
+function getCurDev() { return devices.find(d => d.key === selectedKey); }
+
+function onHeroClick() {
+  const dev = getCurDev();
+  if (!dev) return;
+  if (!dev.online) {
+    if (dev.mac) return triggerWol(dev.mac);
+    return openPowerSheet();
+  }
+  if (dev.isNas) {
+    hasNative && window.EriiAndroid.openUrl(`http://${dev.ipv4}:${cfg.nas_http_port || 5666}`);
+    return;
+  }
+  if (hasNative) {
+    const ok = window.EriiAndroid.openRdp(dev.ipv4);
+    if (!ok) {
+      window.EriiAndroid.setClipboard(dev.ipv4);
+      toast('未检测到微软远程桌面 App，已复制 IP（请安装 Windows App / RD Client）');
+    }
+  }
+}
+
+function openMoonlight() {
+  const dev = getCurDev();
+  if (!dev || !dev.ipv4) return;
+  if (hasNative) {
+    window.EriiAndroid.setClipboard(dev.ipv4);
+    const ok = window.EriiAndroid.launchPackage('com.limelight.noir') || window.EriiAndroid.launchPackage('com.limelight');
+    toast(ok ? `已启动串流客户端（已复制 ${dev.ipv4}）` : `未安装 Moonlight/Artemis（已复制 ${dev.ipv4}）`);
+  }
+}
+
+function openEasyTierApp() {
+  if (hasNative) {
+    const ok = window.EriiAndroid.launchPackage('com.easytier.easytier');
+    if (!ok) toast('未检测到 EasyTier 安卓版，请先安装 EasyTier APK');
+  }
+}
+
+function copyIp(ip) {
+  if (!ip) return;
+  if (hasNative) window.EriiAndroid.setClipboard(ip);
+  toast(`已复制 IP：${ip}`);
+}
+
+async function triggerWol(mac) {
+  const onlineIps = devices.filter(d => d.online && d.ipv4).map(d => d.ipv4);
+  if (!onlineIps.length && cfg.anchor_ip) onlineIps.push(cfg.anchor_ip);
+  if (!onlineIps.length) return toast('当前没有在线节点可以中继唤醒包');
+  let okCount = 0;
+  for (const ip of onlineIps) {
+    const r = await apiCall(ip, 'POST', '/api/wol', { mac }, 3000);
+    if (r.status === 200 && r.data && r.data.ok) okCount++;
+  }
+  toast(okCount > 0 ? `已通过 ${okCount} 台在线节点广播唤醒包 (${mac})` : '发送唤醒包失败，请检查在线节点');
+}
+
+function showSheet(html) {
+  document.getElementById('modalSheet').innerHTML = html;
+  document.getElementById('modalMask').classList.add('show');
+}
+function closeModal() {
+  document.getElementById('modalMask').classList.remove('show');
+}
+
+function openPowerSheet() {
+  const dev = getCurDev();
+  if (!dev) return;
+  showSheet(`
+    <div class="modal-head"><h3 class="modal-title">电源与隐私控制</h3><button class="btn btn-sec btn-sm" onclick="closeModal()">关闭</button></div>
+    ${dev.online ? `
+      <div class="tool-grid">
+        <button class="btn btn-sec" onclick="doPower('lock')">🔒 锁屏</button>
+        <button class="btn btn-sec" onclick="doPower('screen_off')">🖤 隐私息屏</button>
+        <button class="btn btn-sec" onclick="doPower('mute')">🔇 静音切换</button>
+        <button class="btn btn-sec" onclick="doPower('sleep')">🌙 睡眠</button>
+        <button class="btn btn-sec" onclick="doPower('reboot',true)">🔄 重启</button>
+        <button class="btn btn-danger" onclick="doPower('shutdown',true)">⏻ 关机</button>
+      </div>
+      <button class="btn btn-sec" style="margin-bottom:12px;" onclick="doPower('cancel')">↩ 取消计划关机</button>
+    ` : `
+      <button class="btn btn-primary" style="margin-bottom:12px;" onclick="wakeFromInput()">⚡ 发送远程开机魔术包 (WOL)</button>
+    `}
+    <div class="field">
+      <label>设备物理网卡 MAC 地址</label>
+      <input class="input" id="sheetMac" value="${esc(dev.mac || '')}" placeholder="AA:BB:CC:DD:EE:FF" />
+    </div>
+  `);
+}
+
+async function doPower(act, needConfirm = false) {
+  const dev = getCurDev();
+  if (!dev) return;
+  if (needConfirm && !confirm(`确定要对 ${dev.displayName} 执行该操作吗？`)) return;
+  const r = await apiCall(dev.ipv4, 'POST', '/api/power', { action: act }, 4000);
+  if (r.status === 200 && r.data && r.data.ok) { toast(r.data.message || '已执行'); closeModal(); }
+  else toast((r.data && r.data.error) || r.error || '执行失败');
+}
+
+function wakeFromInput() {
+  const mac = document.getElementById('sheetMac').value.trim();
+  if (!mac) return toast('请先输入 MAC 地址');
+  closeModal();
+  triggerWol(mac);
+}
+
+function openClipSheet() {
+  const dev = getCurDev();
+  if (!dev || !dev.online) return toast('设备离线');
+  showSheet(`
+    <div class="modal-head"><h3 class="modal-title">跨设备剪贴板</h3><button class="btn btn-sec btn-sm" onclick="closeModal()">关闭</button></div>
+    <div class="field"><textarea class="textarea" id="clipBox" placeholder="读取电脑剪贴板，或输入文本推送到电脑..."></textarea></div>
+    <div style="display:flex;gap:8px;margin-bottom:8px;">
+      <button class="btn btn-primary" onclick="pushPhoneClip()">⚡ 推手机剪贴板给电脑</button>
+      <button class="btn btn-sec" onclick="pullPcClip()">📥 拉电脑剪贴板</button>
+    </div>
+    <button class="btn btn-sec" onclick="pushBoxClip()">📤 推送上方文本框内容</button>
+  `);
+}
+
+async function pushPhoneClip() {
+  const dev = getCurDev();
+  const txt = hasNative ? window.EriiAndroid.getClipboard() : '';
+  document.getElementById('clipBox').value = txt;
+  const r = await apiCall(dev.ipv4, 'POST', '/api/clipboard', { text: txt }, 4000);
+  toast(r.status === 200 ? '已推送到电脑剪贴板' : '推送失败（需电脑端 v2.0+）');
+}
+
+async function pullPcClip() {
+  const dev = getCurDev();
+  const r = await apiCall(dev.ipv4, 'GET', '/api/clipboard', null, 4000);
+  if (r.status === 200 && r.data && r.data.ok) {
+    document.getElementById('clipBox').value = r.data.text || '';
+    if (hasNative) window.EriiAndroid.setClipboard(r.data.text || '');
+    toast('已拉取并复制到手机剪贴板');
+  } else toast('读取失败（需电脑端 v2.0+）');
+}
+
+async function pushBoxClip() {
+  const dev = getCurDev();
+  const txt = document.getElementById('clipBox').value;
+  const r = await apiCall(dev.ipv4, 'POST', '/api/clipboard', { text: txt }, 4000);
+  toast(r.status === 200 ? '已写入电脑剪贴板' : '写入失败');
+}
+
+let termCwd = '';
+function openTermSheet() {
+  const dev = getCurDev();
+  if (!dev || !dev.online) return toast('设备离线');
+  termCwd = '';
+  showSheet(`
+    <div class="modal-head"><h3 class="modal-title">远程终端 · ${esc(dev.displayName)}</h3><button class="btn btn-sec btn-sm" onclick="closeModal()">关闭</button></div>
+    <div class="term-box" id="termBox">已连接 ${esc(dev.ipv4)} PowerShell 通道。\n输入命令并点击执行。\n</div>
+    <div style="display:flex;gap:8px;">
+      <input class="input" id="termIn" placeholder="例如 ipconfig / dir / tasklist" onkeydown="if(event.key==='Enter')runTermCmd()" />
+      <button class="btn btn-primary btn-sm" onclick="runTermCmd()">执行</button>
+    </div>
+  `);
+}
+
+async function runTermCmd() {
+  const dev = getCurDev();
+  const inEl = document.getElementById('termIn');
+  const box = document.getElementById('termBox');
+  const cmd = inEl.value.trim();
+  if (!cmd) return;
+  inEl.value = '';
+  box.textContent += `\nPS ${termCwd || '~'}> ${cmd}\n`;
+  box.scrollTop = box.scrollHeight;
+  const r = await apiCall(dev.ipv4, 'POST', '/api/exec', { command: cmd, cwd: termCwd }, 32000);
+  if (r.status === 200 && r.data && r.data.ok) {
+    if (r.data.cwd) termCwd = r.data.cwd;
+    if (r.data.stdout) box.textContent += r.data.stdout;
+    if (r.data.stderr) box.textContent += `[ERR] ${r.data.stderr}`;
+  } else {
+    box.textContent += `[ERR] ${(r.data && r.data.error) || r.error || '执行失败'}\n`;
+  }
+  box.scrollTop = box.scrollHeight;
+}
+
+function fmtSize(b) {
+  const u = ['B','KB','MB','GB']; let v = Number(b || 0), i = 0;
+  while (v >= 1024 && i < u.length - 1) { v /= 1024; i++; }
+  return `${i === 0 ? v : v.toFixed(1)} ${u[i]}`;
+}
+
+function openFilesSheet() {
+  const dev = getCurDev();
+  if (!dev || !dev.online) return toast('设备离线');
+  showSheet(`
+    <div class="modal-head">
+      <h3 class="modal-title">共享文件夹 · ${esc(dev.displayName)}</h3>
+      <button class="btn btn-sec btn-sm" onclick="closeModal()">关闭</button>
+    </div>
+    <button class="btn btn-primary" style="margin-bottom:12px;" onclick="uploadToPc()">📤 上传手机文件到电脑共享目录</button>
+    <div id="ftList"><div style="text-align:center;color:var(--muted);padding:18px;font-size:12px;">加载中...</div></div>
+  `);
+  loadRemoteFiles();
+}
+
+async function loadRemoteFiles() {
+  const dev = getCurDev();
+  const listEl = document.getElementById('ftList');
+  if (!dev || !listEl) return;
+  const r = await apiCall(dev.ipv4, 'GET', '/api/files', null, 5000);
+  if (r.status !== 200 || !r.data || !r.data.ok) {
+    listEl.innerHTML = `<div style="text-align:center;color:var(--danger);padding:16px;font-size:12px;">读取失败</div>`;
+    return;
+  }
+  const files = r.data.files || [];
+  if (!files.length) {
+    listEl.innerHTML = `<div style="text-align:center;color:var(--muted);padding:16px;font-size:12px;">电脑共享目录暂无文件</div>`;
+    return;
+  }
+  listEl.innerHTML = files.map(f => `
+    <div class="ft-row">
+      <div style="min-width:0;flex:1;">
+        <div style="font-size:13px;font-weight:600;word-break:break-all;">${esc(f.name)}</div>
+        <div style="font-size:11px;color:var(--muted);">${fmtSize(f.size)}</div>
+      </div>
+      <button class="btn btn-sec btn-sm" onclick="downloadFromPc('${esc(f.name)}')">下载</button>
+    </div>
+  `).join('');
+}
+
+function uploadToPc() {
+  const dev = getCurDev();
+  if (!dev || !hasNative) return;
+  toast('请选择要上传的文件...');
+  window.EriiAndroid.pickAndUploadFile(dev.ipv4, getToken());
+}
+
+window.__onUploadDone = (res) => {
+  if (res.canceled) return;
+  if (res.ok) { toast(`已上传：${res.name}`); loadRemoteFiles(); }
+  else toast(res.error || '上传失败');
+};
+
+function downloadFromPc(name) {
+  const dev = getCurDev();
+  if (!dev || !hasNative) return;
+  toast(`开始下载 ${name}...`);
+  window.EriiAndroid.downloadFile(dev.ipv4, getToken(), name);
+}
+
+window.__onDownloadDone = (res) => {
+  if (res.ok) toast(`已保存到 ${res.path}`);
+  else toast(res.error || '下载失败');
+};
+
+function renderDirect(el) {
+  el.innerHTML = `
+    <div class="card">
+      <div style="font-size:15px;font-weight:800;margin-bottom:12px;">IP 快速直连</div>
+      <div class="field">
+        <label>目标虚拟 IP</label>
+        <input class="input" id="dirIp" placeholder="例如 10.126.126.10" value="${esc(cfg.anchor_ip || '')}" />
+      </div>
+      <div class="tool-grid">
+        <button class="btn btn-primary" onclick="dirAction('rdp')">远程桌面 RDP</button>
+        <button class="btn btn-sec" onclick="dirAction('nas')">打开 NAS HTTP</button>
+        <button class="btn btn-sec" onclick="dirAction('nash')">打开 NAS HTTPS</button>
+        <button class="btn btn-sec" onclick="openEasyTierApp()">打开 EasyTier</button>
+      </div>
+    </div>`;
+}
+
+function dirAction(type) {
+  const ip = document.getElementById('dirIp').value.trim();
+  if (!ip) return toast('请输入 IP');
+  if (!hasNative) return;
+  if (type === 'rdp') {
+    if (!window.EriiAndroid.openRdp(ip)) toast('未安装微软远程桌面 App');
+  } else if (type === 'nas') {
+    window.EriiAndroid.openUrl(`http://${ip}:${cfg.nas_http_port || 5666}`);
+  } else if (type === 'nash') {
+    window.EriiAndroid.openUrl(`https://${ip}:${cfg.nas_https_port || 5667}`);
+  }
+}
+
+function renderSettings(el) {
+  el.innerHTML = `
+    <div class="card">
+      <div style="font-size:15px;font-weight:800;margin-bottom:8px;">📱 一键导入电脑端配对码</div>
+      <div class="field">
+        <input class="input" id="pairCodeIn" placeholder="粘贴电脑端复制的 erii://pair/... 配对码" />
+        <div class="hint">在电脑端「设置 → 复制安卓配对码」后粘贴到此处，自动填入全部参数。</div>
+      </div>
+      <button class="btn btn-primary" onclick="importPairCode()">一键导入并连接</button>
+    </div>
+
+    <div class="card">
+      <div style="font-size:15px;font-weight:800;margin-bottom:10px;">局域网与锚点配置</div>
+      <div class="field"><label>局域网名称 (Network Name)</label><input class="input" id="sNet" value="${esc(cfg.network_name)}" /></div>
+      <div class="field"><label>局域网密钥 (Network Secret)</label><input class="input" id="sSec" value="${esc(cfg.network_secret)}" /></div>
+      <div class="field"><label>锚点电脑虚拟 IP（任意一台在线电脑，用于拉取全网设备）</label><input class="input" id="sAnchor" value="${esc(cfg.anchor_ip)}" placeholder="例如 10.126.126.1" /></div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:10px;">
+        <div class="field"><label>NAS HTTP 端口</label><input class="input" type="number" id="sNasHttp" value="${cfg.nas_http_port || 5666}" /></div>
+        <div class="field"><label>NAS HTTPS 端口</label><input class="input" type="number" id="sNasHttps" value="${cfg.nas_https_port || 5667}" /></div>
+      </div>
+      <button class="btn btn-primary" onclick="saveSettingsForm()">保存并刷新设备</button>
+    </div>
+
+    <div class="card">
+      <div style="font-size:14px;font-weight:700;margin-bottom:8px;">配套客户端快捷入口</div>
+      <div style="display:flex;gap:8px;">
+        <button class="btn btn-sec" onclick="openEasyTierApp()">启动 EasyTier VPN</button>
+        <button class="btn btn-sec" onclick="hasNative&&window.EriiAndroid.openUrl('https://github.com/EasyTier/EasyTier/releases/latest')">下载 EasyTier</button>
+      </div>
+      <div class="hint" style="margin-top:8px;">Erii 远程安卓版 v2.1.0 · 后台零常驻服务、零额外耗电。</div>
+    </div>
+  `;
+}
+
+function importPairCode() {
+  const raw = document.getElementById('pairCodeIn').value.trim();
+  if (!raw.startsWith('erii://pair/')) return toast('配对码格式不正确（应以 erii://pair/ 开头）');
+  try {
+    const b64 = raw.slice('erii://pair/'.length);
+    const bin = atob(b64);
+    const bytes = Uint8Array.from(bin, c => c.charCodeAt(0));
+    const json = JSON.parse(new TextDecoder().decode(bytes));
+    cfg.network_name = json.n || '';
+    cfg.network_secret = json.s || '';
+    if (json.a) cfg.anchor_ip = json.a;
+    if (json.nh) cfg.nas_http_port = json.nh;
+    if (json.ns) cfg.nas_https_port = json.ns;
+    saveCfg();
+    toast('配对码导入成功，正在同步设备...');
+    switchTab('devices');
+    refreshDevices(true);
+  } catch {
+    toast('配对码解析失败，请重新从电脑端复制');
+  }
+}
+
+function saveSettingsForm() {
+  cfg.network_name = document.getElementById('sNet').value.trim();
+  cfg.network_secret = document.getElementById('sSec').value.trim();
+  cfg.anchor_ip = document.getElementById('sAnchor').value.trim();
+  cfg.nas_http_port = Number(document.getElementById('sNasHttp').value) || 5666;
+  cfg.nas_https_port = Number(document.getElementById('sNasHttps').value) || 5667;
+  saveCfg();
+  toast('配置已保存');
+  switchTab('devices');
+  refreshDevices(true);
+}
+
+window.__onBackPress = () => {
+  if (document.getElementById('modalMask').classList.contains('show')) { closeModal(); return true; }
+  if (selectedKey) { selectedKey = null; render(); return true; }
+  if (activeTab !== 'devices') { switchTab('devices'); return true; }
+  return false;
+};
+
+loadCfg();
+buildDeviceListFromCache();
+render();
+if (cfg.network_name && cfg.anchor_ip) refreshDevices(false);
+</script>
+</body>
+</html>

@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut, powerMonitor } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const os = require('os');
@@ -22,6 +22,11 @@ let lastCpuSample = null;
 let cachedDiskInfo = { ts: 0, text: '' };
 let engineMode = 'stopped'; // 'builtin' | 'external' | 'unconfigured' | 'stopped' | 'error'
 let engineLastError = '';
+let cachedAppData = null;
+let manualStoppingEngine = false;
+let engineRestartAttempts = 0;
+let engineRestartTimer = null;
+let controlServerRetryCount = 0;
 
 const gotTheLock = app.requestSingleInstanceLock();
 if (!gotTheLock) {
@@ -86,6 +91,7 @@ function loadDefaultConfig() {
 }
 
 function loadAppData() {
+  if (cachedAppData) return cachedAppData;
   const filePath = getDataFilePath();
   const defCfg = loadDefaultConfig();
   const fallback = {
@@ -107,17 +113,20 @@ function loadAppData() {
   }
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8'));
-    return {
+    cachedAppData = {
       ...fallback,
       ...parsed,
       config: { ...fallback.config, ...(parsed.config || {}) }
     };
+    return cachedAppData;
   } catch {
+    cachedAppData = fallback;
     return fallback;
   }
 }
 
 function saveAppData(data) {
+  cachedAppData = data;
   const filePath = getDataFilePath();
   fs.mkdirSync(path.dirname(filePath), { recursive: true });
   fs.writeFileSync(filePath, JSON.stringify(data, null, 2), 'utf-8');
@@ -283,17 +292,20 @@ function sampleCpuPercent() {
 }
 
 function getSystemDiskFree() {
-  return new Promise((resolve) => {
-    if (Date.now() - cachedDiskInfo.ts < 30000 && cachedDiskInfo.text) {
-      return resolve(cachedDiskInfo.text);
-    }
-    const ps = "$d=Get-PSDrive -Name C -ErrorAction SilentlyContinue; if($d){ [math]::Round($d.Free/1GB,1).ToString() + '/' + [math]::Round(($d.Used+$d.Free)/1GB,0).ToString() + ' GB' }";
-    execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 3000 }, (_err, stdout) => {
-      const txt = String(stdout || '').trim() || '-';
+  if (Date.now() - cachedDiskInfo.ts < 30000 && cachedDiskInfo.text) {
+    return Promise.resolve(cachedDiskInfo.text);
+  }
+  try {
+    if (typeof fs.statfsSync === 'function') {
+      const st = fs.statfsSync('C:\\');
+      const freeGb = ((st.bavail * st.bsize) / (1024 ** 3)).toFixed(1);
+      const totalGb = Math.round((st.blocks * st.bsize) / (1024 ** 3));
+      const txt = `${freeGb}/${totalGb} GB`;
       cachedDiskInfo = { ts: Date.now(), text: txt };
-      resolve(txt);
-    });
-  });
+      return Promise.resolve(txt);
+    }
+  } catch {}
+  return Promise.resolve('-');
 }
 
 async function collectLocalMetrics() {
@@ -370,8 +382,26 @@ function startControlServer() {
         hostname: data.config.hostname || os.hostname(),
         mac: meta.primaryMac,
         macs: meta.macs,
-        allow_remote_power: data.config.allow_remote_power !== false
+        allow_remote_power: data.config.allow_remote_power !== false,
+        appVersion: app.getVersion()
       });
+    }
+
+    if (req.method === 'GET' && pathname === '/api/peers') {
+      queryPeers().then((st) => {
+        const latest = loadAppData();
+        sendJson(200, {
+          ok: Boolean(st && st.ok),
+          local: st ? st.local : null,
+          peers: (st && st.peers) || [],
+          knownDevices: latest.knownDevices || {},
+          aliases: latest.aliases || {},
+          nas_http_port: Number(latest.config.nas_http_port) || 5666,
+          nas_https_port: Number(latest.config.nas_https_port) || 5667,
+          appVersion: app.getVersion()
+        });
+      }).catch(() => sendJson(500, { ok: false, error: 'query peers failed' }));
+      return;
     }
 
     if (req.method === 'GET' && pathname === '/api/version') {
@@ -633,10 +663,24 @@ function startControlServer() {
     remoteSocket.on('close', () => clientSocket.destroy());
   });
 
-  controlServer.on('error', () => {
-    // Port may already be in use; ignore non-fatally
+  controlServer.on('error', (err) => {
+    writeLog('WARN', `Control server error: ${err.code || err.message}`);
+    if (err && err.code === 'EADDRINUSE' && controlServerRetryCount < 5 && !isQuitting) {
+      controlServerRetryCount += 1;
+      setTimeout(() => {
+        try {
+          if (controlServer) {
+            controlServer.close();
+            controlServer = null;
+          }
+        } catch {}
+        startControlServer();
+      }, 2000);
+    }
   });
-  controlServer.listen(CONTROL_PORT, '0.0.0.0');
+  controlServer.listen(CONTROL_PORT, '0.0.0.0', () => {
+    controlServerRetryCount = 0;
+  });
 }
 
 // ===================== LAN peer-to-peer auto update =====================
@@ -1042,14 +1086,26 @@ function setWindowsAutoStart(enable) {
     if (!app.isPackaged) return resolve({ ok: true, skipped: true });
     const taskName = 'EriiRemote_AutoStart';
     if (enable) {
-      execFile('schtasks', [
-        '/Create', '/TN', taskName,
-        '/TR', `"${process.execPath}"`,
-        '/SC', 'ONLOGON',
-        '/RL', 'HIGHEST',
-        '/F'
-      ], { windowsHide: true }, (err, _stdout, stderr) => {
-        resolve({ ok: !err, error: err ? String(stderr || err.message) : '' });
+      const esc = (s) => String(s || '').replace(/'/g, "''");
+      const ps = [
+        `$action = New-ScheduledTaskAction -Execute '${esc(process.execPath)}'`,
+        `$trigger = New-ScheduledTaskTrigger -AtLogOn`,
+        `$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest`,
+        `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)`,
+        `Register-ScheduledTask -TaskName '${taskName}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null`
+      ].join('; ');
+      execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 15000 }, (err, _stdout, stderr) => {
+        if (!err) return resolve({ ok: true });
+        // Fallback to schtasks if PowerShell ScheduledTasks module fails
+        execFile('schtasks', [
+          '/Create', '/TN', taskName,
+          '/TR', `"${process.execPath}"`,
+          '/SC', 'ONLOGON',
+          '/RL', 'HIGHEST',
+          '/F'
+        ], { windowsHide: true }, (err2, _out2, stderr2) => {
+          resolve({ ok: !err2, error: err2 ? String(stderr2 || stderr || err2.message) : '' });
+        });
       });
     } else {
       execFile('schtasks', ['/Delete', '/TN', taskName, '/F'], { windowsHide: true }, () => {
@@ -1064,6 +1120,8 @@ async function startEasyTierEngine(forceRestart = false) {
   const cfg = data.config;
 
   if (forceRestart) {
+    manualStoppingEngine = true;
+    if (engineRestartTimer) { clearTimeout(engineRestartTimer); engineRestartTimer = null; }
     if (easytierProc) {
       const oldProc = easytierProc;
       easytierProc = null;
@@ -1076,6 +1134,7 @@ async function startEasyTierEngine(forceRestart = false) {
       });
       await new Promise((r) => setTimeout(r, 700));
     }
+    manualStoppingEngine = false;
   }
 
   if (!easytierProc) {
@@ -1148,10 +1207,21 @@ async function startEasyTierEngine(forceRestart = false) {
       if (easytierProc !== proc) return;
       writeLog('WARN', `easytier-core exited with code ${code}`);
       easytierProc = null;
-      if (!isQuitting) {
+      if (!isQuitting && !manualStoppingEngine) {
         engineMode = code === 0 ? 'stopped' : 'error';
+        // Auto-heal: restart crashed easytier-core with exponential backoff (3s -> 6s -> 15s -> 30s)
+        const delays = [3000, 6000, 15000, 30000];
+        const delay = delays[Math.min(engineRestartAttempts, delays.length - 1)];
+        engineRestartAttempts += 1;
+        writeLog('INFO', `Watchdog scheduling easytier-core auto-restart #${engineRestartAttempts} in ${delay}ms`);
+        if (engineRestartTimer) clearTimeout(engineRestartTimer);
+        engineRestartTimer = setTimeout(() => {
+          engineRestartTimer = null;
+          if (!isQuitting && !easytierProc) startEasyTierEngine(false).catch(() => {});
+        }, delay);
       }
     });
+    engineRestartAttempts = 0;
     return { ok: true, mode: 'builtin' };
   } catch (e) {
     engineMode = 'error';
@@ -1354,11 +1424,22 @@ function createWindow() {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
-      backgroundThrottling: false
+      backgroundThrottling: true
     }
   });
 
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
+
+  mainWindow.on('show', () => notifyRenderer('window-visibility', true));
+  mainWindow.on('restore', () => notifyRenderer('window-visibility', true));
+  mainWindow.on('minimize', () => notifyRenderer('window-visibility', false));
+  mainWindow.on('hide', () => {
+    notifyRenderer('window-visibility', false);
+    // Trim Chromium cache when minimized to tray for minimal background memory footprint
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.session.clearCache().catch(() => {});
+    }
+  });
 
   mainWindow.on('close', (e) => {
     if (!isQuitting) {
@@ -1420,11 +1501,33 @@ app.whenReady().then(async () => {
   ensureRdpSigningCert().catch(() => {});
   ensureMsrdcInstalled().catch(() => {});
   await startEasyTierEngine(false);
-  // Run peer discovery & auto-update check independently in main process every 60s
-  // so tray-minimized instances never get throttled by Chromium.
-  setInterval(() => {
-    queryPeers().catch(() => {});
+  // Main-process 60s lightweight watchdog: peer discovery, LAN update check, and dead-tunnel self-healing
+  setInterval(async () => {
+    if (isQuitting) return;
+    if (engineMode === 'builtin' && !easytierProc && !engineRestartTimer) {
+      writeLog('WARN', 'Watchdog: built-in easytier-core missing, restarting...');
+      await startEasyTierEngine(false).catch(() => {});
+    }
+    const st = await queryPeers().catch(() => null);
+    if (engineMode === 'builtin' && (!st || !st.ok) && consecutivePeerFailures >= 5) {
+      writeLog('WARN', `Watchdog: ${consecutivePeerFailures} consecutive RPC failures, restarting easytier-core...`);
+      consecutivePeerFailures = 0;
+      await startEasyTierEngine(true).catch(() => {});
+    }
   }, 60 * 1000);
+
+  // Auto-heal EasyTier tunnel after Windows wakes from sleep / hibernate
+  powerMonitor.on('resume', () => {
+    writeLog('INFO', 'System resumed from sleep/hibernate, checking EasyTier tunnel in 4s...');
+    setTimeout(async () => {
+      if (isQuitting) return;
+      const st = await queryPeers().catch(() => null);
+      if ((!st || !st.ok) && engineMode === 'builtin') {
+        writeLog('WARN', 'Post-resume check failed, restarting easytier-core...');
+        await startEasyTierEngine(true).catch(() => {});
+      }
+    }, 4000);
+  });
 });
 
 app.on('before-quit', () => {
@@ -2168,3 +2271,23 @@ ipcMain.handle('port-map-delete', (_e, id) => {
 });
 
 ipcMain.handle('restart-engine', () => startEasyTierEngine(true));
+
+ipcMain.handle('get-mobile-pair-code', async () => {
+  const data = loadAppData();
+  const cfg = data.config || {};
+  if (!cfg.network_name || !cfg.network_secret) {
+    return { ok: false, error: '请先配置局域网名称与密钥' };
+  }
+  const st = lastGoodPeerState || await queryPeers().catch(() => null);
+  const localIp = (st && st.local && st.local.ipv4) ? st.local.ipv4 : (cfg.static_ip || '');
+  const payload = {
+    n: cfg.network_name.trim(),
+    s: cfg.network_secret.trim(),
+    a: localIp,
+    p: Array.isArray(cfg.public_peers) ? cfg.public_peers : [],
+    nh: Number(cfg.nas_http_port) || 5666,
+    ns: Number(cfg.nas_https_port) || 5667
+  };
+  const code = 'erii://pair/' + Buffer.from(JSON.stringify(payload), 'utf8').toString('base64');
+  return { ok: true, code, localIp };
+});

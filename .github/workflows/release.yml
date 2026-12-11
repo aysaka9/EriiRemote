@@ -1,4 +1,4 @@
-name: Build Windows Installer
+name: Build Windows & Android Releases
 
 on:
   push:
@@ -41,8 +41,44 @@ jobs:
           name: EriiRemote-Windows-Installer
           path: dist/*Setup*.exe
 
-      - name: Create GitHub Release (on tag)
+      - name: Publish Windows Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           files: dist/*Setup*.exe
+
+  build-android:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.5'
+
+      - name: Build Android APK
+        working-directory: android
+        run: |
+          gradle assembleRelease --no-daemon
+          TAG_VER="${GITHUB_REF_NAME:-v2.1.0}"
+          cp app/build/outputs/apk/release/app-release.apk "EriiRemote-Android-${TAG_VER}.apk"
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: EriiRemote-Android-APK
+          path: android/EriiRemote-Android-*.apk
+
+      - name: Publish Android APK to Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: android/EriiRemote-Android-*.apk
