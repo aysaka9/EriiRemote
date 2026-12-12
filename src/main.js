@@ -1,4 +1,4 @@
-const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut, powerMonitor, desktopCapturer } = require('electron');
+const { app, BrowserWindow, ipcMain, Tray, Menu, shell, nativeImage, dialog, clipboard, globalShortcut, powerMonitor, desktopCapturer, screen } = require('electron');
 
 // CRITICAL for WebRTC over EasyTier virtual LAN: emit real IPv4 host candidates instead of mDNS *.local
 app.commandLine.appendSwitch('disable-features', 'WebRtcHideLocalIpsWithMdns');
@@ -2198,6 +2198,7 @@ ipcMain.handle('save-meta', (_e, patch) => {
   if (patch.quickLaunches) data.quickLaunches = patch.quickLaunches;
   if (patch.knownDevices) data.knownDevices = patch.knownDevices;
   if (patch.default_connect_mode) data.config.default_connect_mode = patch.default_connect_mode;
+  if (patch.apollo_options) data.config.apollo_options = { ...(data.config.apollo_options || {}), ...patch.apollo_options };
   saveAppData(data);
   return { ok: true };
 });
@@ -2510,7 +2511,7 @@ ipcMain.handle('connect-webrtc', (_e, { ip, hostname }) => {
   return { ok: true, target: ip, client: 'webrtc' };
 });
 
-ipcMain.handle('connect-apollo', async (_e, { ip, hostname }) => {
+ipcMain.handle('connect-apollo', async (_e, { ip, hostname, options }) => {
   if (!ip) return { ok: false, error: '无效 IP' };
   const exe = findMoonlightExe();
   if (!exe) {
@@ -2525,8 +2526,39 @@ ipcMain.handle('connect-apollo', async (_e, { ip, hostname }) => {
   }
   // Zero-PIN automatic bidirectional certificate pairing over 17988 before launching Moonlight stream!
   await autoPairApolloWithPeer(ip, hostname).catch(() => {});
-  spawn(exe, ['stream', ip, 'Desktop'], { detached: true, stdio: 'ignore' }).unref();
-  return { ok: true, target: ip, client: 'apollo-moonlight' };
+
+  const opts = options || {};
+  let resStr = String(opts.resolution || 'auto');
+  if (resStr === 'auto') {
+    try {
+      const disp = screen.getPrimaryDisplay();
+      const sf = disp.scaleFactor || 1;
+      const w = Math.round((disp.size.width || 1920) * sf);
+      const h = Math.round((disp.size.height || 1080) * sf);
+      resStr = `${w}x${h}`;
+    } catch {
+      resStr = '1920x1080';
+    }
+  }
+  const fps = String(Number(opts.fps) || 60);
+  const bitrateKbps = String((Number(opts.bitrateMbps) || 25) * 1000);
+  const displayMode = ['windowed', 'borderless', 'fullscreen'].includes(opts.displayMode) ? opts.displayMode : 'windowed';
+
+  const args = [
+    'stream',
+    '--resolution', resStr,
+    '--fps', fps,
+    '--bitrate', bitrateKbps,
+    '--display-mode', displayMode,
+    '--capture-system-keys', 'always',
+    '--absolute-mouse',
+    '--quit-after',
+    ip,
+    'Desktop'
+  ];
+  writeLog('INFO', `Launching Moonlight-Qt: ${args.join(' ')}`);
+  spawn(exe, args, { detached: true, stdio: 'ignore' }).unref();
+  return { ok: true, target: ip, client: 'apollo-moonlight', resolution: resStr, fps, displayMode };
 });
 
 ipcMain.handle('install-apollo-remote', async (_e, ip) => {

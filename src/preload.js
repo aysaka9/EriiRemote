@@ -10,7 +10,7 @@ contextBridge.exposeInMainWorld('eriiApi', {
   saveMeta: (patch) => ipcRenderer.invoke('save-meta', patch),
   connectRdp: (ip, hostname) => ipcRenderer.invoke('connect-rdp', { ip, hostname }),
   connectWebRtc: (ip, hostname) => ipcRenderer.invoke('connect-webrtc', { ip, hostname }),
-  connectApollo: (ip, hostname) => ipcRenderer.invoke('connect-apollo', { ip, hostname }),
+  connectApollo: (ip, hostname, options) => ipcRenderer.invoke('connect-apollo', { ip, hostname, options }),
   apolloPairPeer: (ip, pin) => ipcRenderer.invoke('apollo-pair-peer', { ip, pin }),
   installApolloNow: () => ipcRenderer.invoke('install-apollo-now'),
   installApolloRemote: (ip) => ipcRenderer.invoke('install-apollo-remote', ip),

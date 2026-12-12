@@ -188,11 +188,18 @@ function renderDeviceDetail() {
   const isP2p = dev.cost === 'p2p';
   const quickItems = (appData.quickLaunches && appData.quickLaunches[dev.key]) || [];
 
-  const connectMode = (appData.config && appData.config.default_connect_mode) || 'webrtc';
+  const connectMode = (appData.config && appData.config.default_connect_mode) || 'apollo';
+  const apOpts = {
+    resolution: 'auto',
+    fps: 60,
+    displayMode: 'windowed',
+    bitrateMbps: 25,
+    ...((appData.config && appData.config.apollo_options) || {})
+  };
   const modeMeta = {
-    webrtc: { cta: '进入桌面 (WebRTC 极速控屏) →', sub: `零微软 RDP · 免密码 · 含声音与中文输入 · ${dev.ipv4}` },
-    apollo: { cta: '进入桌面 (Apollo 4K 高刷) →', sub: `Apollo 虚拟屏 + Moonlight 120Hz 串流 · ${dev.ipv4}` },
-    rdp: { cta: '进入桌面 (微软 RDP) →', sub: `Windows 原生远程桌面 (动态分辨率) · ${dev.ipv4}` }
+    apollo: { cta: '进入桌面 (Apollo 4K 高刷) →', sub: `Apollo 虚拟屏 · 全系统快捷键透传 · ${apOpts.resolution === 'auto' ? '自适应本机分辨率' : apOpts.resolution} ${apOpts.fps}fps · ${dev.ipv4}` },
+    rdp: { cta: '进入桌面 (微软 RDP) →', sub: `Windows 原生远程桌面 (动态分辨率) · ${dev.ipv4}` },
+    webrtc: { cta: '进入桌面 (WebRTC 应急直连) →', sub: `零外部软件 · 免密码应急控屏 · ${dev.ipv4}` }
   }[connectMode] || { cta: '进入桌面 →', sub: dev.ipv4 };
 
   const ctaText = dev.online
@@ -225,11 +232,40 @@ function renderDeviceDetail() {
       <div class="mode-switch-bar">
         <span style="font-size:12px;font-weight:600;color:var(--text-sub);">连接引擎</span>
         <div class="mode-pills">
-          <button class="mode-pill ${connectMode === 'webrtc' ? 'active' : ''}" data-cmode="webrtc">⚡ WebRTC 直连</button>
           <button class="mode-pill ${connectMode === 'apollo' ? 'active' : ''}" data-cmode="apollo">🎮 Apollo 4K高刷</button>
           <button class="mode-pill ${connectMode === 'rdp' ? 'active' : ''}" data-cmode="rdp">🪟 微软 RDP</button>
+          <button class="mode-pill ${connectMode === 'webrtc' ? 'active' : ''}" data-cmode="webrtc">⚡ WebRTC 应急</button>
         </div>
-      </div>` : ''}
+      </div>
+      ${connectMode === 'apollo' ? `
+      <div class="apollo-opts-bar" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;padding:8px 14px;background:#fff;border-bottom:1px solid var(--border);font-size:12px;">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;">
+          <select class="select" id="apRes" style="padding:4px 8px;font-size:12px;width:auto;">
+            <option value="auto" ${apOpts.resolution==='auto'?'selected':''}>分辨率：自适应本机</option>
+            <option value="1920x1080" ${apOpts.resolution==='1920x1080'?'selected':''}>1080P (1920×1080)</option>
+            <option value="2560x1440" ${apOpts.resolution==='2560x1440'?'selected':''}>2K (2560×1440)</option>
+            <option value="2560x1600" ${apOpts.resolution==='2560x1600'?'selected':''}>2.5K (2560×1600)</option>
+            <option value="3840x2160" ${apOpts.resolution==='3840x2160'?'selected':''}>4K (3840×2160)</option>
+          </select>
+          <select class="select" id="apFps" style="padding:4px 8px;font-size:12px;width:auto;">
+            <option value="60" ${Number(apOpts.fps)===60?'selected':''}>60 FPS</option>
+            <option value="120" ${Number(apOpts.fps)===120?'selected':''}>120 FPS</option>
+            <option value="30" ${Number(apOpts.fps)===30?'selected':''}>30 FPS</option>
+          </select>
+          <select class="select" id="apMode" style="padding:4px 8px;font-size:12px;width:auto;">
+            <option value="windowed" ${apOpts.displayMode==='windowed'?'selected':''}>窗口化</option>
+            <option value="borderless" ${apOpts.displayMode==='borderless'?'selected':''}>无边框全屏</option>
+            <option value="fullscreen" ${apOpts.displayMode==='fullscreen'?'selected':''}>独占全屏</option>
+          </select>
+          <select class="select" id="apBitrate" style="padding:4px 8px;font-size:12px;width:auto;">
+            <option value="15" ${Number(apOpts.bitrateMbps)===15?'selected':''}>15 Mbps</option>
+            <option value="25" ${Number(apOpts.bitrateMbps)===25?'selected':''}>25 Mbps (推荐)</option>
+            <option value="40" ${Number(apOpts.bitrateMbps)===40?'selected':''}>40 Mbps (超清)</option>
+            <option value="60" ${Number(apOpts.bitrateMbps)===60?'selected':''}>60 Mbps (极清)</option>
+          </select>
+        </div>
+        <span style="font-size:11px;color:var(--text-muted);">全快捷键已启用 · Ctrl+Alt+Shift+X 切全屏 · +Q 退出</span>
+      </div>` : ''}` : ''}
       <div class="hero-banner ${dev.online ? '' : 'offline'} ${dev.isNas ? 'nas-theme' : ''}" id="heroConnect">
         <div class="hero-orb"></div>
         <div class="hero-ring"></div>
@@ -523,6 +559,22 @@ function renderDeviceDetail() {
     });
   });
 
+  const saveApOpts = async () => {
+    const next = {
+      resolution: document.getElementById('apRes')?.value || 'auto',
+      fps: Number(document.getElementById('apFps')?.value) || 60,
+      displayMode: document.getElementById('apMode')?.value || 'windowed',
+      bitrateMbps: Number(document.getElementById('apBitrate')?.value) || 25
+    };
+    if (!appData.config) appData.config = {};
+    appData.config.apollo_options = next;
+    await window.eriiApi.saveMeta({ apollo_options: next });
+  };
+  ['apRes', 'apFps', 'apMode', 'apBitrate'].forEach((id) => {
+    const el = document.getElementById(id);
+    if (el) el.addEventListener('change', saveApOpts);
+  });
+
   document.getElementById('heroConnect').addEventListener('click', async () => {
     if (!dev.online) {
       if (dev.mac) {
@@ -537,10 +589,11 @@ function renderDeviceDetail() {
       toast('正在打开 NAS 后台...');
     } else if (connectMode === 'webrtc') {
       await window.eriiApi.connectWebRtc(dev.ipv4, dev.displayName);
-      toast(`正在建立 WebRTC 极速控屏连接：${dev.displayName}...`);
+      toast(`正在建立 WebRTC 应急控屏连接：${dev.displayName}...`);
     } else if (connectMode === 'apollo') {
-      toast(`正在免 PIN 自动校验证书并拉起 Apollo 4K 串流：${dev.displayName}...`);
-      const res = await window.eriiApi.connectApollo(dev.ipv4, dev.displayName);
+      const curApOpts = (appData.config && appData.config.apollo_options) || apOpts;
+      toast(`正在免 PIN 校验并拉起 Apollo 4K 串流（全快捷键透传）：${dev.displayName}...`);
+      const res = await window.eriiApi.connectApollo(dev.ipv4, dev.displayName, curApOpts);
       if (res && !res.ok && res.notFound) {
         toast('未检测到 Moonlight-Qt，正在后台为您自动静默安装...');
         window.eriiApi.installMoonlightNow();
