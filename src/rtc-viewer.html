@@ -171,6 +171,7 @@ async function connect() {
   document.getElementById('btnInstallRemoteVdd').style.display = 'none';
   await pc.setRemoteDescription({ type: ans.type || 'answer', sdp: ans.sdp });
 
+  let lastBytes = 0;
   clearInterval(statsTimer);
   statsTimer = setInterval(async () => {
     if (!pc) return;
@@ -179,10 +180,13 @@ async function connect() {
       if (r.type === 'inbound-rtp' && r.kind === 'video') {
         const now = performance.now();
         if (lastTs > 0 && r.framesDecoded >= lastFrames) {
-          const fps = Math.round(((r.framesDecoded - lastFrames) * 1000) / Math.max(1, now - lastTs));
-          document.getElementById('statsLabel').textContent = `${r.frameWidth || ''}x${r.frameHeight || ''} · ${fps} FPS`;
+          const dt = Math.max(1, now - lastTs);
+          const fps = Math.round(((r.framesDecoded - lastFrames) * 1000) / dt);
+          const mbps = r.bytesReceived >= lastBytes ? (((r.bytesReceived - lastBytes) * 8) / (dt * 1000)).toFixed(1) : '0.0';
+          document.getElementById('statsLabel').textContent = `${r.frameWidth || ''}x${r.frameHeight || ''} · ${fps} FPS · ${mbps} Mbps`;
         }
         lastFrames = r.framesDecoded || 0;
+        lastBytes = r.bytesReceived || 0;
         lastTs = now;
       }
     });

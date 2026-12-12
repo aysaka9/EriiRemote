@@ -117,8 +117,11 @@ function getLocalMoonlightIdentity() {
     execFile('powershell.exe', ['-NoProfile', '-Command', ps], { windowsHide: true, timeout: 6000 }, (_err, stdout) => {
       try {
         const obj = JSON.parse(String(stdout || '{}').trim() || '{}');
-        if (obj && obj.cert && obj.cert.includes('BEGIN CERTIFICATE')) {
-          return resolve({ ok: true, uniqueid: obj.uniqueid || '', cert: obj.cert });
+        // Strip Qt QSettings @ByteArray(...) wrapper and extract clean PEM certificate
+        const m = String(obj && obj.cert || '').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+        if (m) {
+          const cleanCert = m[0].replace(/\r\n/g, '\n') + '\n';
+          return resolve({ ok: true, uniqueid: obj.uniqueid || '', cert: cleanCert });
         }
       } catch {}
       resolve({ ok: false });
@@ -128,8 +131,13 @@ function getLocalMoonlightIdentity() {
 
 function registerMoonlightHostInRegistry(ip, hostname, uuid, srvcertPem) {
   return new Promise((resolve) => {
-    const tmpCert = path.join(app.getPath('userData'), 'tmp-srvcert.pem');
-    try { fs.writeFileSync(tmpCert, srvcertPem, 'utf8'); } catch { return resolve(false); }
+    const m = String(srvcertPem || '').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+    if (!m) return resolve(false);
+    const cleanPem = m[0].replace(/\r\n/g, '\n') + '\n';
+    // Qt QSettings on Windows stores QByteArray as REG_SZ "@ByteArray(<raw>)"
+    const qtByteArray = `@ByteArray(${cleanPem})`;
+    const tmpCert = path.join(app.getPath('userData'), 'tmp-srvcert.txt');
+    try { fs.writeFileSync(tmpCert, qtByteArray, 'utf8'); } catch { return resolve(false); }
     const esc = (s) => String(s || '').replace(/'/g, "''");
     const ps = [
       '$base = "HKCU:\\Software\\Moonlight Game Streaming Project\\Moonlight\\hosts"',
@@ -139,7 +147,7 @@ function registerMoonlightHostInRegistry(ip, hostname, uuid, srvcertPem) {
       `$targetUuid = '${esc(uuid)}'`,
       `$targetIp = '${esc(ip)}'`,
       `$targetHost = '${esc(hostname || ip)}'`,
-      `$certBytes = [System.IO.File]::ReadAllBytes('${esc(tmpCert)}')`,
+      `$certStr = [System.IO.File]::ReadAllText('${esc(tmpCert)}', [System.Text.Encoding]::UTF8)`,
       '$foundIdx = 0',
       'for ($i = 1; $i -le $size; $i++) {',
       '  $sub = Join-Path $base "$i"',
@@ -154,14 +162,38 @@ function registerMoonlightHostInRegistry(ip, hostname, uuid, srvcertPem) {
       'Set-ItemProperty -Path $sub -Name hostname -Value $targetHost -Type String',
       'Set-ItemProperty -Path $sub -Name uuid -Value $targetUuid -Type String',
       'Set-ItemProperty -Path $sub -Name localaddress -Value $targetIp -Type String',
+      'Set-ItemProperty -Path $sub -Name localport -Value 47989 -Type DWord',
       'Set-ItemProperty -Path $sub -Name manualaddress -Value $targetIp -Type String',
-      'Set-ItemProperty -Path $sub -Name srvcert -Value $certBytes -Type Binary',
+      'Set-ItemProperty -Path $sub -Name manualport -Value 47989 -Type DWord',
+      'Set-ItemProperty -Path $sub -Name srvcert -Value $certStr -Type String',
       'Write-Output "OK"'
     ].join('; ');
     execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 8000 }, (err, stdout) => {
       try { fs.rmSync(tmpCert, { force: true }); } catch {}
       resolve(!err && String(stdout || '').includes('OK'));
     });
+  });
+}
+
+function waitForLocalPort(port, timeoutMs = 15000) {
+  return new Promise((resolve) => {
+    const deadline = Date.now() + timeoutMs;
+    const probe = () => {
+      const sock = net.connect(port, '127.0.0.1');
+      sock.setTimeout(1000);
+      sock.once('connect', () => { sock.destroy(); resolve(true); });
+      sock.once('error', () => {
+        sock.destroy();
+        if (Date.now() < deadline) setTimeout(probe, 600);
+        else resolve(false);
+      });
+      sock.once('timeout', () => {
+        sock.destroy();
+        if (Date.now() < deadline) setTimeout(probe, 600);
+        else resolve(false);
+      });
+    };
+    probe();
   });
 }
 
@@ -887,16 +919,25 @@ function startControlServer() {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/apollo/install') {
+      if (data.config.allow_remote_power === false) {
+        return sendJson(403, { ok: false, error: '目标设备已关闭远程控制权限' });
+      }
+      ensureApolloInstalled().then((r) => sendJson(r.ok ? 200 : 500, r));
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/apollo/auto-pair') {
       let raw = '';
       req.on('data', (c) => { if (raw.length < 65536) raw += c; });
       req.on('end', async () => {
         let body = {};
         try { body = JSON.parse(raw || '{}'); } catch {}
-        const clientCert = String(body.cert || '').trim();
+        const certMatch = String(body.cert || '').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+        const clientCert = certMatch ? (certMatch[0].replace(/\r\n/g, '\n') + '\n') : '';
         const clientName = String(body.name || 'EriiRemote-Client').trim();
         const clientUuid = String(body.uuid || crypto.randomUUID()).toUpperCase();
-        if (!clientCert.includes('BEGIN CERTIFICATE')) {
+        if (!clientCert) {
           return sendJson(400, { ok: false, error: '无效的客户端证书' });
         }
         const cfgDir = getApolloConfigDir();
@@ -910,13 +951,26 @@ function startControlServer() {
           const state = JSON.parse(fs.readFileSync(statePath, 'utf8'));
           if (!state.root) state.root = {};
           if (!Array.isArray(state.root.named_devices)) state.root.named_devices = [];
-          const norm = (s) => String(s || '').replace(/\r\n/g, '\n').trim();
-          const exists = state.root.named_devices.some((d) => norm(d.cert) === norm(clientCert));
+          const norm = (s) => {
+            const m = String(s || '').match(/-----BEGIN CERTIFICATE-----[\s\S]*?-----END CERTIFICATE-----/);
+            return m ? (m[0].replace(/\r\n/g, '\n') + '\n') : String(s || '').trim();
+          };
+          // Self-heal any previously corrupted entries (e.g. @ByteArray wrapper or string booleans)
+          let healed = false;
+          for (const d of state.root.named_devices) {
+            const clean = norm(d.cert);
+            if (d.cert !== clean) { d.cert = clean; healed = true; }
+            if (typeof d.perm !== 'number') { d.perm = Number(d.perm) || 119480064; healed = true; }
+            for (const bk of ['always_use_virtual_display', 'allow_client_commands', 'enable_legacy_ordering']) {
+              if (typeof d[bk] !== 'boolean') { d[bk] = (d[bk] === true || d[bk] === 'true'); healed = true; }
+            }
+          }
+          const exists = state.root.named_devices.some((d) => norm(d.cert) === clientCert);
           let newlyAdded = false;
           if (!exists) {
             state.root.named_devices.push({
               name: clientName,
-              cert: norm(clientCert) + '\n',
+              cert: clientCert,
               uuid: clientUuid,
               perm: 119480064,
               always_use_virtual_display: true,
@@ -924,16 +978,25 @@ function startControlServer() {
               display_mode: '',
               enable_legacy_ordering: false
             });
-            fs.writeFileSync(statePath, JSON.stringify(state, null, 4), 'utf8');
             newlyAdded = true;
-            writeLog('INFO', `Added zero-PIN Apollo client cert for ${clientName}, reloading Apollo...`);
+          }
+          if (newlyAdded || healed) {
+            fs.writeFileSync(statePath, JSON.stringify(state, null, 4), 'utf8');
+            writeLog('INFO', `Updated Apollo sunshine_state.json (newlyAdded=${newlyAdded}, healed=${healed}), reloading Apollo...`);
             const exe = findApolloExeGlobal();
             if (exe) {
               await new Promise((r) => execFile('taskkill', ['/F', '/IM', 'sunshine.exe'], { windowsHide: true }, () => r()));
-              await new Promise((r) => setTimeout(r, 600));
-              spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore', windowsHide: true }).unref();
-              await new Promise((r) => setTimeout(r, 1800));
+              await new Promise((r) => setTimeout(r, 700));
+              // If ApolloService is installed it auto-restarts; otherwise spawn directly
+              const runningNow = await checkApolloRunning();
+              if (!runningNow) {
+                spawn(exe, [], { cwd: path.dirname(exe), detached: true, stdio: 'ignore', windowsHide: true }).unref();
+              }
+              await waitForLocalPort(47989, 15000);
             }
+          } else {
+            const ready = await waitForLocalPort(47989, 1500);
+            if (!ready) await ensureApolloCredsAndStart().then(() => waitForLocalPort(47989, 12000));
           }
           const srvcert = fs.readFileSync(certPath, 'utf8');
           return sendJson(200, {
@@ -2453,10 +2516,25 @@ ipcMain.handle('connect-apollo', async (_e, { ip, hostname }) => {
   if (!exe) {
     return { ok: false, notFound: true, error: '未检测到 Moonlight-Qt 客户端' };
   }
+  const token = getAuthToken(loadAppData().config);
+  if (token) {
+    const st = await httpJsonRequest(ip, 'GET', '/api/apollo/status', null, token, 3500);
+    if (st.status === 200 && st.data && st.data.ok && !st.data.installed) {
+      return { ok: false, remoteApolloMissing: true, error: '目标电脑尚未安装 Apollo 被控端' };
+    }
+  }
   // Zero-PIN automatic bidirectional certificate pairing over 17988 before launching Moonlight stream!
   await autoPairApolloWithPeer(ip, hostname).catch(() => {});
   spawn(exe, ['stream', ip, 'Desktop'], { detached: true, stdio: 'ignore' }).unref();
   return { ok: true, target: ip, client: 'apollo-moonlight' };
+});
+
+ipcMain.handle('install-apollo-remote', async (_e, ip) => {
+  const token = getAuthToken(loadAppData().config);
+  if (!token || !ip) return { ok: false, error: '请先配置局域网密钥' };
+  const res = await httpJsonRequest(ip, 'POST', '/api/apollo/install', {}, token, 185000);
+  if (res.status === 200 && res.data && res.data.ok) return { ok: true, message: '✅ 目标电脑已自动安装并启动 Apollo 被控端！' };
+  return { ok: false, error: (res.data && res.data.error) || res.error || '远程安装 Apollo 失败（请确认目标电脑已升级至 v3.1.0+）' };
 });
 
 ipcMain.handle('rtc-get-screen-source', async () => {

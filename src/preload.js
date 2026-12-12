@@ -13,6 +13,7 @@ contextBridge.exposeInMainWorld('eriiApi', {
   connectApollo: (ip, hostname) => ipcRenderer.invoke('connect-apollo', { ip, hostname }),
   apolloPairPeer: (ip, pin) => ipcRenderer.invoke('apollo-pair-peer', { ip, pin }),
   installApolloNow: () => ipcRenderer.invoke('install-apollo-now'),
+  installApolloRemote: (ip) => ipcRenderer.invoke('install-apollo-remote', ip),
   installMoonlightNow: () => ipcRenderer.invoke('install-moonlight-now'),
   installVddLocal: () => ipcRenderer.invoke('install-vdd-local'),
   installVddRemote: (ip) => ipcRenderer.invoke('install-vdd-remote', ip),

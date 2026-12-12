@@ -544,6 +544,31 @@ function renderDeviceDetail() {
       if (res && !res.ok && res.notFound) {
         toast('未检测到 Moonlight-Qt，正在后台为您自动静默安装...');
         window.eriiApi.installMoonlightNow();
+      } else if (res && !res.ok && res.remoteApolloMissing) {
+        showModal(`
+          <h3 class="modal-title">目标电脑尚未安装 Apollo 被控端</h3>
+          <div style="font-size:13px;color:var(--text-sub);line-height:1.6;">
+            <b>${escapeHtml(dev.displayName)}</b> 目前未安装 Apollo（含 SudoVDA 虚拟显示器），因此无法建立 Apollo 4K 串流。点击下方按钮可直接远程为目标电脑静默安装并自动初始化。
+          </div>
+          <div class="modal-actions">
+            <button class="btn-sec" onclick="closeModal()">取消</button>
+            <button class="btn-primary" id="btnRemoteInstApollo">🚀 一键远程给目标电脑安装 Apollo</button>
+          </div>
+        `);
+        document.getElementById('btnRemoteInstApollo').addEventListener('click', async (ev) => {
+          const b = ev.target;
+          b.disabled = true;
+          b.textContent = '⏳ 正在给目标电脑下载并安装 Apollo（约 30~60 秒）...';
+          const ir = await window.eriiApi.installApolloRemote(dev.ipv4);
+          if (ir && ir.ok) {
+            toast(ir.message || 'Apollo 远程安装成功！');
+            closeModal();
+          } else {
+            b.disabled = false;
+            b.textContent = '🚀 一键远程给目标电脑安装 Apollo';
+            toast((ir && ir.error) || '远程安装失败');
+          }
+        });
       }
     } else {
       await window.eriiApi.connectRdp(dev.ipv4, dev.hostname);

@@ -15,6 +15,36 @@ function cleanup() {
   }
 }
 
+function boostVideoSdpBitrate(sdp, maxKbps = 15000, startKbps = 8000, minKbps = 3000) {
+  const lines = String(sdp || '').split('\r\n');
+  const out = [];
+  let inVideo = false;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (line.startsWith('m=video ')) {
+      inVideo = true;
+      out.push(line);
+      continue;
+    }
+    if (line.startsWith('m=')) {
+      inVideo = false;
+      out.push(line);
+      continue;
+    }
+    if (inVideo && line.startsWith('c=IN ')) {
+      out.push(line);
+      out.push(`b=AS:${maxKbps}`);
+      continue;
+    }
+    if (inVideo && line.startsWith('a=fmtp:') && !line.includes('x-google-max-bitrate')) {
+      out.push(`${line};x-google-min-bitrate=${minKbps};x-google-start-bitrate=${startKbps};x-google-max-bitrate=${maxKbps}`);
+      continue;
+    }
+    out.push(line);
+  }
+  return out.join('\r\n');
+}
+
 window.rtcBridge.onStop(() => cleanup());
 
 window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
@@ -24,14 +54,16 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
     if (!src || !src.id) {
       return window.rtcBridge.sendAnswer(reqId, { ok: false, error: (src && src.error) || '无法捕获被控端屏幕' });
     }
-    const w = Math.min(Math.max(Number(maxWidth) || 1920, 640), 3840);
-    const fps = Math.min(Math.max(Number(maxFps) || 60, 10), 60);
+    const w = Math.min(Math.max(Number(maxWidth) || 1920, 960), 3840);
+    const fps = Math.min(Math.max(Number(maxFps) || 60, 15), 60);
     const videoConstraint = {
       mandatory: {
         chromeMediaSource: 'desktop',
         chromeMediaSourceId: src.id,
+        minWidth: Math.min(w, 1280),
         maxWidth: w,
-        maxHeight: Math.round(w * 9 / 16),
+        maxHeight: Math.round(w * 0.75),
+        minFrameRate: Math.min(fps, 30),
         maxFrameRate: fps
       }
     };
@@ -48,13 +80,32 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
     }
 
     const vTrack = localStream.getVideoTracks()[0];
+    // CRITICAL: 'detail' tells Chromium to preserve razor-sharp desktop text & native resolution (never downscale to 480p!)
     if (vTrack && 'contentHint' in vTrack) {
-      try { vTrack.contentHint = 'motion'; } catch {}
+      try { vTrack.contentHint = 'detail'; } catch {}
     }
+
     pc = new RTCPeerConnection({ iceServers: [] });
+    let videoSender = null;
     for (const track of localStream.getTracks()) {
-      pc.addTrack(track, localStream);
+      const sender = pc.addTrack(track, localStream);
+      if (track.kind === 'video') videoSender = sender;
     }
+
+    // Prefer H.264 / VP9 hardware codecs for sharp desktop clarity
+    try {
+      if (RTCRtpSender.getCapabilities) {
+        const caps = RTCRtpSender.getCapabilities('video');
+        if (caps && caps.codecs) {
+          const preferred = caps.codecs.filter((c) => /H264|VP9/i.test(c.mimeType));
+          const others = caps.codecs.filter((c) => !/H264|VP9/i.test(c.mimeType));
+          const trans = pc.getTransceivers().find((t) => t.sender === videoSender);
+          if (trans && trans.setCodecPreferences && preferred.length) {
+            trans.setCodecPreferences([...preferred, ...others]);
+          }
+        }
+      }
+    } catch {}
 
     pc.ondatachannel = (ev) => {
       const ch = ev.channel;
@@ -73,7 +124,21 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
 
     await pc.setRemoteDescription({ type: type || 'offer', sdp });
     const answer = await pc.createAnswer();
+    answer.sdp = boostVideoSdpBitrate(answer.sdp, 15000, 8000, 3000);
     await pc.setLocalDescription(answer);
+
+    // Lock high bitrate & maintain-resolution on the RTP sender
+    if (videoSender) {
+      try {
+        const params = videoSender.getParameters();
+        if (!params.encodings || !params.encodings.length) params.encodings = [{}];
+        params.encodings[0].maxBitrate = 15000000;
+        params.encodings[0].scaleResolutionDownBy = 1.0;
+        params.encodings[0].maxFramerate = fps;
+        params.degradationPreference = 'maintain-resolution';
+        await videoSender.setParameters(params);
+      } catch {}
+    }
 
     // Wait for local ICE gathering to complete (LAN/EasyTier host candidates)
     await new Promise((resolve) => {
@@ -91,7 +156,7 @@ window.rtcBridge.onOffer(async ({ reqId, sdp, type, maxWidth, maxFps }) => {
     window.rtcBridge.sendAnswer(reqId, {
       ok: true,
       type: pc.localDescription.type,
-      sdp: pc.localDescription.sdp,
+      sdp: boostVideoSdpBitrate(pc.localDescription.sdp, 15000, 8000, 3000),
       screenW: settings.width || 1920,
       screenH: settings.height || 1080
     });
