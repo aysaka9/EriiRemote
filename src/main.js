@@ -416,6 +416,33 @@ if (!gotTheLock) {
   app.quit();
 }
 
+const START_MINIMIZED = process.argv.includes('--minimized');
+
+process.on('uncaughtException', (err) => {
+  try {
+    writeLog('ERROR', `uncaughtException: ${(err && err.stack) ? err.stack : String(err)}`);
+  } catch {}
+});
+
+process.on('unhandledRejection', (reason) => {
+  try {
+    writeLog('ERROR', `unhandledRejection: ${(reason && reason.stack) ? reason.stack : String(reason)}`);
+  } catch {}
+});
+
+app.on('child-process-gone', (_e, details) => {
+  try {
+    writeLog('WARN', `child-process-gone: type=${details && details.type} reason=${details && details.reason} exitCode=${details && details.exitCode}`);
+  } catch {}
+});
+
+// Keep app alive in tray even if all windows are closed/recreated unexpectedly
+app.on('window-all-closed', (e) => {
+  if (!isQuitting) {
+    e.preventDefault();
+  }
+});
+
 function getResourcePath(...parts) {
   if (app.isPackaged) {
     return path.join(process.resourcesPath, ...parts);
@@ -792,9 +819,28 @@ function startControlServer() {
   if (controlServer) return;
   controlServer = http.createServer((req, res) => {
     const sendJson = (status, obj) => {
-      const buf = Buffer.from(JSON.stringify(obj), 'utf-8');
-      res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': buf.length });
-      res.end(buf);
+      if (res.writableEnded || res.headersSent) return;
+      try {
+        const buf = Buffer.from(JSON.stringify(obj), 'utf-8');
+        res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': buf.length });
+        res.end(buf);
+      } catch {}
+    };
+
+    const pipeFileToRes = (filePath) => {
+      try {
+        const st = fs.statSync(filePath);
+        res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size });
+        const rs = fs.createReadStream(filePath);
+        rs.on('error', (err) => {
+          writeLog('WARN', `Stream read error (${path.basename(filePath)}): ${err.message || err}`);
+          try { if (!res.writableEnded) res.end(); } catch {}
+        });
+        res.on('close', () => { try { rs.destroy(); } catch {} });
+        rs.pipe(res);
+      } catch (e) {
+        sendJson(500, { ok: false, error: String(e.message || e) });
+      }
     };
 
     const data = loadAppData();
@@ -851,18 +897,14 @@ function startControlServer() {
     if (req.method === 'GET' && pathname === '/api/asar') {
       const p = getLocalAsarPath();
       if (!p) return sendJson(404, { ok: false, error: 'asar not available' });
-      const st = fs.statSync(p);
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size });
-      fs.createReadStream(p).pipe(res);
+      pipeFileToRes(p);
       return;
     }
 
     if (req.method === 'GET' && pathname === '/api/installer') {
       const p = getLocalInstallerPath();
       if (!p) return sendJson(404, { ok: false, error: 'installer not available' });
-      const st = fs.statSync(p);
-      res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Length': st.size });
-      fs.createReadStream(p).pipe(res);
+      pipeFileToRes(p);
       return;
     }
 
@@ -1121,12 +1163,7 @@ function startControlServer() {
       if (!safeName || !fs.existsSync(target) || !fs.statSync(target).isFile()) {
         return sendJson(404, { ok: false, error: 'file not found' });
       }
-      const st = fs.statSync(target);
-      res.writeHead(200, {
-        'Content-Type': 'application/octet-stream',
-        'Content-Length': st.size
-      });
-      fs.createReadStream(target).pipe(res);
+      pipeFileToRes(target);
       return;
     }
 
@@ -1693,6 +1730,74 @@ function killProcessSync(pid) {
   });
 }
 
+function getUserStoppedFlagPath() {
+  return path.join(app.getPath('userData'), 'user-stopped.flag');
+}
+
+function setUserStoppedFlag(stopped) {
+  try {
+    const p = getUserStoppedFlagPath();
+    if (stopped) {
+      fs.mkdirSync(path.dirname(p), { recursive: true });
+      fs.writeFileSync(p, String(Date.now()), 'utf8');
+    } else if (fs.existsSync(p)) {
+      fs.rmSync(p, { force: true });
+    }
+  } catch {}
+}
+
+function writeGuardianVbs() {
+  const vbsPath = path.join(app.getPath('userData'), 'guardian.vbs');
+  const flagPath = getUserStoppedFlagPath();
+  const exePath = process.execPath;
+  const exeName = path.basename(exePath);
+  const escVbs = (s) => String(s || '').replace(/"/g, '""');
+  const vbs = [
+    'On Error Resume Next',
+    'Set fso = CreateObject("Scripting.FileSystemObject")',
+    `If fso.FileExists("${escVbs(flagPath)}") Then WScript.Quit 0`,
+    `If Not fso.FileExists("${escVbs(exePath)}") Then WScript.Quit 0`,
+    'Set wmi = GetObject("winmgmts://./root/cimv2")',
+    `Set procs = wmi.ExecQuery("SELECT ProcessId FROM Win32_Process WHERE Name = '${exeName.replace(/'/g, "''")}'")`,
+    'If procs.Count = 0 Then',
+    '  Set sh = CreateObject("WScript.Shell")',
+    `  sh.Run """${escVbs(exePath)}"" --minimized", 0, False`,
+    'End If'
+  ].join('\r\n') + '\r\n';
+  fs.mkdirSync(path.dirname(vbsPath), { recursive: true });
+  fs.writeFileSync(vbsPath, vbs, 'utf8');
+  return vbsPath;
+}
+
+// Zero-resident-RAM crash guardian via Windows Task Scheduler (runs 30ms every 3 min, 0 MB idle RAM)
+function ensureWindowsGuardian(enable) {
+  return new Promise((resolve) => {
+    if (!app.isPackaged) return resolve({ ok: true, skipped: true });
+    const guardTask = 'EriiRemote_Guardian';
+    if (!enable) {
+      execFile('schtasks', ['/Delete', '/TN', guardTask, '/F'], { windowsHide: true }, () => resolve({ ok: true }));
+      return;
+    }
+    try {
+      const vbsPath = writeGuardianVbs();
+      const esc = (s) => String(s || '').replace(/'/g, "''");
+      const ps = [
+        `$action = New-ScheduledTaskAction -Execute 'wscript.exe' -Argument '//B //Nologo "${esc(vbsPath)}"'`,
+        `$trigger = New-ScheduledTaskTrigger -Once -At (Get-Date).AddMinutes(1) -RepetitionInterval (New-TimeSpan -Minutes 3)`,
+        `$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest`,
+        `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Minutes 1)`,
+        `Register-ScheduledTask -TaskName '${guardTask}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null`
+      ].join('; ');
+      execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 15000 }, (err) => {
+        if (!err) writeLog('INFO', 'Windows crash guardian task (EriiRemote_Guardian) registered (3-min interval, 0 MB idle)');
+        resolve({ ok: !err });
+      });
+    } catch {
+      resolve({ ok: false });
+    }
+  });
+}
+
 function setWindowsAutoStart(enable) {
   return new Promise((resolve) => {
     try { app.setLoginItemSettings({ openAtLogin: false }); } catch {}
@@ -1701,18 +1806,19 @@ function setWindowsAutoStart(enable) {
     if (enable) {
       const esc = (s) => String(s || '').replace(/'/g, "''");
       const ps = [
-        `$action = New-ScheduledTaskAction -Execute '${esc(process.execPath)}'`,
+        `$action = New-ScheduledTaskAction -Execute '${esc(process.execPath)}' -Argument '--minimized'`,
         `$trigger = New-ScheduledTaskTrigger -AtLogOn`,
         `$principal = New-ScheduledTaskPrincipal -UserId $env:USERNAME -LogonType Interactive -RunLevel Highest`,
         `$settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -StartWhenAvailable -ExecutionTimeLimit (New-TimeSpan -Days 0) -RestartCount 999 -RestartInterval (New-TimeSpan -Minutes 1)`,
         `Register-ScheduledTask -TaskName '${taskName}' -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null`
       ].join('; ');
-      execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 15000 }, (err, _stdout, stderr) => {
+      execFile('powershell.exe', ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-Command', ps], { windowsHide: true, timeout: 15000 }, async (err, _stdout, stderr) => {
+        await ensureWindowsGuardian(true);
         if (!err) return resolve({ ok: true });
         // Fallback to schtasks if PowerShell ScheduledTasks module fails
         execFile('schtasks', [
           '/Create', '/TN', taskName,
-          '/TR', `"${process.execPath}"`,
+          '/TR', `"${process.execPath}" --minimized`,
           '/SC', 'ONLOGON',
           '/RL', 'HIGHEST',
           '/F'
@@ -1721,8 +1827,10 @@ function setWindowsAutoStart(enable) {
         });
       });
     } else {
-      execFile('schtasks', ['/Delete', '/TN', taskName, '/F'], { windowsHide: true }, () => {
-        resolve({ ok: true });
+      ensureWindowsGuardian(false).then(() => {
+        execFile('schtasks', ['/Delete', '/TN', taskName, '/F'], { windowsHide: true }, () => {
+          resolve({ ok: true });
+        });
       });
     }
   });
@@ -2022,13 +2130,14 @@ function findMoonlightExe() {
   return null;
 }
 
-function createWindow() {
+function createWindow(showNow = !START_MINIMIZED) {
   const iconPath = getAssetPath('icon.png');
   mainWindow = new BrowserWindow({
     width: 1080,
     height: 700,
     minWidth: 920,
     minHeight: 600,
+    show: showNow,
     frame: false,
     title: 'Erii 远程',
     icon: iconPath,
@@ -2042,6 +2151,24 @@ function createWindow() {
   });
 
   mainWindow.loadFile(path.join(__dirname, 'index.html'));
+
+  mainWindow.webContents.on('did-finish-load', () => {
+    if (!showNow && mainWindow && !mainWindow.isDestroyed()) {
+      notifyRenderer('window-visibility', false);
+    }
+  });
+
+  // Auto-recover if Chromium renderer/GPU crashes (e.g. after Windows Modern Standby wake)
+  mainWindow.webContents.on('render-process-gone', (_e, details) => {
+    writeLog('ERROR', `Main renderer gone: reason=${details && details.reason} exitCode=${details && details.exitCode}, recreating hidden window...`);
+    if (isQuitting) return;
+    const wasVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+    try { if (mainWindow && !mainWindow.isDestroyed()) mainWindow.destroy(); } catch {}
+    mainWindow = null;
+    setTimeout(() => {
+      if (!isQuitting && !mainWindow) createWindow(wasVisible);
+    }, 1500);
+  });
 
   mainWindow.on('show', () => notifyRenderer('window-visibility', true));
   mainWindow.on('restore', () => notifyRenderer('window-visibility', true));
@@ -2060,6 +2187,20 @@ function createWindow() {
       mainWindow.hide();
     }
   });
+
+  mainWindow.on('closed', () => {
+    mainWindow = null;
+  });
+}
+
+function showMainWindow() {
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    createWindow(true);
+    return;
+  }
+  if (mainWindow.isMinimized()) mainWindow.restore();
+  mainWindow.show();
+  mainWindow.focus();
 }
 
 function createTray() {
@@ -2067,13 +2208,14 @@ function createTray() {
   tray = new Tray(iconImg);
   tray.setToolTip('Erii 远程 - 异地局域网控制中心');
   const contextMenu = Menu.buildFromTemplate([
-    { label: '打开 Erii 远程', click: () => { if (mainWindow) { mainWindow.show(); mainWindow.focus(); } } },
+    { label: '打开 Erii 远程', click: () => showMainWindow() },
     { label: '重新连接局域网', click: () => startEasyTierEngine(true) },
     { type: 'separator' },
     {
       label: '退出程序',
       click: () => {
         isQuitting = true;
+        setUserStoppedFlag(true);
         if (easytierProc) {
           try { easytierProc.kill(); } catch {}
         }
@@ -2085,32 +2227,27 @@ function createTray() {
     }
   ]);
   tray.setContextMenu(contextMenu);
-  tray.on('double-click', () => {
-    if (mainWindow) {
-      mainWindow.show();
-      mainWindow.focus();
-    }
-  });
+  tray.on('double-click', () => showMainWindow());
 }
 
 app.on('second-instance', () => {
-  if (mainWindow) {
-    if (mainWindow.isMinimized()) mainWindow.restore();
-    mainWindow.show();
-    mainWindow.focus();
-  }
+  setUserStoppedFlag(false);
+  showMainWindow();
 });
 
 app.whenReady().then(async () => {
-  writeLog('INFO', `EriiRemote v${app.getVersion()} starting (packaged=${app.isPackaged})`);
-  createWindow();
+  setUserStoppedFlag(false);
+  writeLog('INFO', `EriiRemote v${app.getVersion()} starting (packaged=${app.isPackaged}, minimized=${START_MINIMIZED})`);
+  createWindow(!START_MINIMIZED);
   createTray();
   getShareDir();
   startControlServer();
   ensureFirewallRule();
   ensureRdpWddmPolicy();
-  applyRdpUdpPolicy(Boolean(loadAppData().config.rdp_disable_udp));
-  registerBossKeyShortcut(loadAppData().config);
+  const initCfg = loadAppData().config;
+  applyRdpUdpPolicy(Boolean(initCfg.rdp_disable_udp));
+  registerBossKeyShortcut(initCfg);
+  if (initCfg.autoStart) ensureWindowsGuardian(true).catch(() => {});
   ensureRdpSigningCert().catch(() => {});
   ensureMsrdcInstalled().catch(() => {});
   if (findApolloExeGlobal()) ensureApolloCredsAndStart().catch(() => {});
@@ -2992,6 +3129,7 @@ ipcMain.handle('port-map-start', (_e, rule) => {
     stopPortTunnel(id);
 
     const server = net.createServer((localSock) => {
+      localSock.on('error', () => { try { localSock.destroy(); } catch {} });
       const proxyReq = http.request({
         hostname: peerIp,
         port: CONTROL_PORT,
