@@ -888,8 +888,22 @@ function startControlServer() {
           ok: true,
           version: app.getVersion(),
           asar: asar ? { sha256: asar.sha256, size: asar.size } : null,
-          installer: inst ? { sha256: inst.sha256, size: inst.size } : null
+          installer: inst ? { sha256: inst.sha256, size: inst.size } : null,
+          public_peers: Array.isArray(data.config.public_peers) ? data.config.public_peers : [],
+          peers_updated_at: Number(data.config.peers_updated_at) || 0
         });
+      });
+      return;
+    }
+
+    if (req.method === 'POST' && pathname === '/api/peers-sync') {
+      let raw = '';
+      req.on('data', (c) => { if (raw.length < 32768) raw += c; });
+      req.on('end', () => {
+        let body = {};
+        try { body = JSON.parse(raw || '{}'); } catch {}
+        const applied = applySyncedPeers(body.public_peers, body.peers_updated_at, body.from || '局域网节点');
+        sendJson(200, { ok: true, applied });
       });
       return;
     }
@@ -1457,6 +1471,47 @@ function downloadFileFromPeer(ip, token, reqPath, dest, expectedSha, expectedSiz
 
 let lastBatchUpdateCheckAt = 0;
 
+function sanitizePeerUris(list) {
+  if (!Array.isArray(list)) return [];
+  const seen = new Set();
+  const out = [];
+  for (const item of list) {
+    const s = String(item || '').trim();
+    if (!s || !/^(tcp|udp|wg|ws|wss|quic):\/\//i.test(s)) continue;
+    if (!seen.has(s)) {
+      seen.add(s);
+      out.push(s);
+    }
+    if (out.length >= 30) break;
+  }
+  return out;
+}
+
+function applySyncedPeers(incomingPeers, incomingTs, fromName) {
+  const data = loadAppData();
+  if (data.config.auto_sync_peers === false) return false;
+  const ts = Number(incomingTs) || 0;
+  const localTs = Number(data.config.peers_updated_at) || 0;
+  if (ts <= localTs) return false;
+  const clean = sanitizePeerUris(incomingPeers);
+  if (!clean.length) return false;
+  const curStr = JSON.stringify(sanitizePeerUris(data.config.public_peers));
+  const newStr = JSON.stringify(clean);
+  data.config.peers_updated_at = ts;
+  if (curStr === newStr) {
+    saveAppData(data);
+    return false;
+  }
+  data.config.public_peers = clean;
+  saveAppData(data);
+  writeLog('INFO', `Auto-synced ${clean.length} public_peers from ${fromName} (ts=${ts})`);
+  notifyRenderer('update-status', { stage: 'peers-synced', count: clean.length, from: fromName });
+  if (engineMode === 'builtin' && !isQuitting) {
+    startEasyTierEngine(true).catch(() => {});
+  }
+  return true;
+}
+
 async function findHighestPeerUpdate(peers, token) {
   const validPeers = (peers || []).filter((p) => p && p.ipv4);
   if (!token || !validPeers.length) return null;
@@ -1470,6 +1525,7 @@ async function findHighestPeerUpdate(peers, token) {
   const latest = loadAppData();
   let dirty = false;
   let best = null;
+  let bestPeersItem = null;
   for (const item of probed) {
     if (!item) continue;
     const key = item.peer.hostname || item.peer.ipv4;
@@ -1480,6 +1536,11 @@ async function findHighestPeerUpdate(peers, token) {
       latest.knownDevices[key].appVersion = item.data.version;
       dirty = true;
     }
+    if (Array.isArray(item.data.public_peers) && item.data.public_peers.length && Number(item.data.peers_updated_at) > 0) {
+      if (!bestPeersItem || Number(item.data.peers_updated_at) > Number(bestPeersItem.data.peers_updated_at)) {
+        bestPeersItem = item;
+      }
+    }
     const asar = item.data.asar;
     const inst = item.data.installer;
     if ((!asar || !asar.sha256) && (!inst || !inst.sha256)) continue;
@@ -1489,6 +1550,13 @@ async function findHighestPeerUpdate(peers, token) {
     }
   }
   if (dirty) saveAppData(latest);
+  if (bestPeersItem) {
+    applySyncedPeers(
+      bestPeersItem.data.public_peers,
+      bestPeersItem.data.peers_updated_at,
+      bestPeersItem.peer.hostname || bestPeersItem.peer.ipv4
+    );
+  }
   return best;
 }
 
@@ -2319,11 +2387,32 @@ ipcMain.handle('get-app-data', () => {
 
 ipcMain.handle('save-config', async (_e, newCfg) => {
   const data = loadAppData();
+  const oldPeersJson = JSON.stringify(sanitizePeerUris(data.config.public_peers));
   data.config = { ...data.config, ...newCfg };
+  const newCleanPeers = sanitizePeerUris(data.config.public_peers);
+  const peersChanged = newCleanPeers.length > 0 && JSON.stringify(newCleanPeers) !== oldPeersJson;
+  if (peersChanged || (newCleanPeers.length > 0 && !data.config.peers_updated_at)) {
+    data.config.public_peers = newCleanPeers;
+    data.config.peers_updated_at = Date.now();
+  }
   saveAppData(data);
   applyRdpUdpPolicy(Boolean(data.config.rdp_disable_udp));
   registerBossKeyShortcut(data.config);
   const autoRes = await setWindowsAutoStart(Boolean(data.config.autoStart));
+  // Immediately push updated handshake nodes to all currently online peers before restarting local engine
+  if (peersChanged && lastGoodPeerState && Array.isArray(lastGoodPeerState.peers) && lastGoodPeerState.peers.length) {
+    const token = getAuthToken(data.config);
+    const fromName = data.config.hostname || os.hostname();
+    if (token) {
+      Promise.all(lastGoodPeerState.peers.map((p) =>
+        p && p.ipv4 ? httpJsonRequest(p.ipv4, 'POST', '/api/peers-sync', {
+          public_peers: data.config.public_peers,
+          peers_updated_at: data.config.peers_updated_at,
+          from: fromName
+        }, token, 2500) : Promise.resolve()
+      )).catch(() => {});
+    }
+  }
   const res = await startEasyTierEngine(true);
   return { ok: true, engine: res, autoStart: autoRes };
 });

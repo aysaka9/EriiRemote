@@ -1227,6 +1227,13 @@ function renderSettings() {
       </div>
       <div class="form-row switch-row">
         <div>
+          <label style="margin:0;">自动同步局域网内最新握手节点（一处修改，全网自动生效）</label>
+          <div class="hint">任意一台电脑更新握手节点列表后，同局域网内其他运行 v3.3.0+ 的设备会自动同步并重连</div>
+        </div>
+        <input type="checkbox" id="cfgAutoSyncPeers" ${cfg.auto_sync_peers !== false ? 'checked' : ''} style="width:18px;height:18px;cursor:pointer;" />
+      </div>
+      <div class="form-row switch-row">
+        <div>
           <label style="margin:0;">无人值守自动静默升级（默认关闭，推荐手动点击升级更安全）</label>
           <div class="hint">开启后发现局域网新版本将自动下载并重启安装；关闭时仅提示，可随时点下方按钮一键升级</div>
         </div>
@@ -1306,6 +1313,7 @@ function renderSettings() {
       rdp_multimon: document.getElementById('cfgMultiMon').checked,
       boss_key_enabled: document.getElementById('cfgBossKeyEnabled').checked,
       boss_key: document.getElementById('cfgBossKey').value.trim() || 'Alt+Q',
+      auto_sync_peers: document.getElementById('cfgAutoSyncPeers').checked,
       auto_update: document.getElementById('cfgAutoUpdate').checked,
       autoStart: document.getElementById('cfgAutoStart').checked
     };
@@ -1418,6 +1426,10 @@ window.refreshPeers = refreshPeers;
       else if (s.stage === 'apollo-ready') { appData.apolloReady = true; toast('✅ Apollo 被控端已自动安装并初始化完成！'); }
       else if (s.stage === 'moonlight-installing') toast('正在后台自动静默安装 Moonlight-Qt 控制端...');
       else if (s.stage === 'moonlight-ready') { appData.moonlightReady = true; toast('✅ Moonlight-Qt 控制端已自动安装就绪！'); }
+      else if (s.stage === 'peers-synced') {
+        window.eriiApi.getAppData().then((d) => { appData = d; });
+        toast(`✅ 已从 ${s.from} 自动同步 ${s.count} 个最新握手节点并重连`);
+      }
       else if (s.stage === 'msrdc-installing') toast('正在后台自动安装微软现代版远程桌面（支持窗口动态分辨率）...');
       else if (s.stage === 'msrdc-ready') {
         appData.msrdcReady = true;
